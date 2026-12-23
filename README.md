@@ -5,7 +5,7 @@
 | claim | n | checked | how to check |
 |---|---|---|---|
 | Offline test suite passes (fake `claude`, fake gateway on loopback) | 88 tests | 2026-12-23, Python 3.10-3.13, Linux | `python3 -m pytest -q` |
-| Sends nothing home: the only network code is one function (`gaents._http`), called only for the endpoint you set | 4 call sites in the code | 2026-12-23 | `python3 -m pytest -q tests/test_no_phone_home.py`; list below |
+| Sends nothing home: the only network code is one function (`gaents._http`), called only for the endpoint you set | 4 call sites in the code | 2026-12-23 | `python3 -m pytest -q tests/test_no_phone_home.py && grep -n '= _http(' gaents.py` |
 | Agentic calls (tools, MCP, `--resume`, stream-json, unknown flags) always run on the real `claude` | 3 tests | 2026-12-23 | `python3 -m pytest -q -k "agentic or unknown_flag"` |
 | The installer installs nothing when a checksum does not match | 2 tests (each under sh, dash, bash where present) | 2026-12-23 | `python3 -m pytest -q tests/test_install.py -k "checksum or missing_from_sums"` |
 | `gaents/grok` is a model id on the default endpoint | 1 listing | 2026-12-23 21:30Z | `curl -s https://api.gaents.com/v1/models \| grep -o '"gaents/grok"'` |
