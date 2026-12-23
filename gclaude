@@ -1,0 +1,1305 @@
+#!/usr/bin/env python3
+"""gclaude: a drop-in for `claude -p` on NON-agentic calls (prompt in, text/JSON out), with a per-call-site route.
+Every place that shells out to `claude -p` for a plain prompt -> answer call can point at gclaude instead; each call site's
+owner then chooses, in one settings file, whether that site stays on the Claude Code CLI or goes to an LLM gateway.
+
+    GCLAUDE_CALL_SITE='myapp/summarise.py::ask' gclaude -p --model haiku --output-format json --tools "" ... < prompt
+
+Backend: the gaents gateway (https://api.gaents.com) or any OpenAI-compatible endpoint:
+  GAENTS_BASE_URL   base URL (default https://api.gaents.com); calls go to <base>/v1/chat/completions
+  GAENTS_API_KEY    the API key (sent as Authorization: Bearer <key>)
+
+Routes (per call site, settings file $GCLAUDE_SETTINGS, else gclaude.json beside this file; with neither, every call goes
+to the real claude unchanged):
+  subscription      run the real `claude` with the argv unchanged (stdin/stdout/stderr/exit code pass through); a meter row
+                    is written.
+  gaents:<alias>    one chat call to the backend (e.g. gaents:gaents/claude-haiku, gaents:gaents/glm-flash, or any model id
+                    the endpoint serves). gaents:same = the caller's --model mapped through settings model_map.
+                    The output is shaped like claude -p's for the --output-format asked (text | json).
+  auto              subscription first; when it answers with a usage limit / rate limit (429) / auth failure (401), one call
+                    to the site's `fallback` alias, inside the site's daily_cash_cap_usd (null = no fallback). Otherwise
+                    the subscription's own output, unchanged.
+  auto-reverse      gateway first (site `primary` alias, default `same`), the subscription when the gateway REFUSES (settings
+                    `refusal`: 402 / insufficient_balance / stop / capacity; `fallback_on: any_error` widens it), when a stop
+                    file exists, or when the site's daily_cash_cap_usd is reached.
+  cli:<tool>        one-shot, tool-less run of a locally installed CLI (settings cli_tools: gemini, codex, grok), output shaped
+                    like claude -p; cost 0 (the CLI's own subscription). Absent tool / not logged in / no parseable answer ->
+                    the site's `then` route (default subscription). Site cli_model picks the CLI's model.
+  ensemble          the site's `arms` (subscription | gaents:<alias> | cli:<tool>) in parallel; `pick`
+                    first_valid | majority; waits for all arms (cost = sum, every arm on the meter row); none valid -> `then`.
+  cache (any route) a site with cache: true (or {ttl_s}) replays a stored successful answer for the exact same recipe
+                    (recipe_hash + route) at cost 0; misses run the route and store a successful answer. Not for agentic calls
+                    or chat_opts.temperature > 0.
+Prompt caching: gateway routes to claude-* aliases (settings cache_system_prompt_aliases; site cache_system_prompt overrides)
+send the system prompt with cache_control {type: ephemeral}; the meter row records cache_system_prompt + the gate's cached_tokens.
+Stop files: before ANY paid route (gaents, auto fallback, auto-reverse) gclaude checks settings `stop_files`; if one exists the
+call goes to the subscription and the meter says so. A spend governor of your own can create/remove such a file.
+A gaents:<alias> site may set on_refusal: subscription (default error = unchanged behaviour).
+Caps at the gate (spend caps can live at the gateway, per user): a site with cap_at_gate: true applies NO client-side
+daily_cash_cap_usd (auto falls back even with a null cap; the gate enforces the per-user cap).
+A gate refusal at that cap (settings gate_cap: HTTP 429, code account_cap) is a YIELD: exit 75, JSON subtype gate_cap, meter
+why=gate_cap with the gate's cap/spent/window; never another paid route. auto-reverse and gaents:<alias> + on_refusal: subscription
+still go to the (unpaid) subscription, as their refusal policy already says.
+Anything agentic (tools on, --allowedTools, MCP servers, --permission-mode, --dangerously-skip-permissions, --resume,
+--continue, --add-dir, --agents, --settings, stream-json in or out) or any flag gclaude does not know is run on the real
+claude unchanged, whatever the route says, and the meter row says why.
+
+Call site: $GCLAUDE_CALL_SITE, else `--call-site X` (stripped before claude sees it), else 'auto:<parent script>'.
+Meter: one JSON line per call to settings meter_log (call_site, route asked/taken, why, model, latency, tokens, cost and
+its basis, proof). Gateway routes also write the client's own call_log row (when set); the gateway keeps its own signed record (proof).
+
+Extra commands (never forwarded): gclaude --gclaude-explain <claude args>  (prints the decision, makes no call)
+                                  gclaude --gclaude-summary [--since ISO]   (per call site and route, from the meter log)
+                                  gclaude --gclaude-version                 (prints gclaude's version)
+`gclaude --version` prints gclaude's version too, unless the script is installed under the name `claude` (a shim): then
+`--version` goes to the real claude, as a drop-in should.
+"""
+import datetime as dt
+import fcntl
+import fnmatch
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+
+__version__ = "0.2.1"
+
+HERE = pathlib.Path(os.path.realpath(__file__)).parent
+sys.path.insert(0, str(HERE))
+import gaents  # noqa: E402
+
+SETTINGS_FILE = HERE / "gclaude.json"
+
+# ---------------------------------------------------------------------------------------------------------------- argv
+# Flags gclaude can emulate on a gaents route (value-taking / boolean). Everything else -> the real claude.
+VALUE_FLAGS = {"--model", "--output-format", "--max-turns", "--system-prompt", "--system-prompt-file", "--append-system-prompt",
+               "--append-system-prompt-file", "--json-schema", "--effort", "--fallback-model", "--setting-sources",
+               "--mcp-config", "--tools", "--max-budget-usd", "--call-site"}
+BOOL_FLAGS = {"-p", "--print", "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands", "--verbose"}
+# Flags that make a call agentic or session-bound (need Claude Code itself). A value-taking one is listed with True.
+AGENTIC_FLAGS = {"--allowedTools": True, "--allowed-tools": True, "--disallowedTools": True, "--disallowed-tools": True,
+                 "--permission-mode": True, "--dangerously-skip-permissions": False, "--continue": False, "-c": False,
+                 "--resume": True, "-r": True, "--session-id": True, "--add-dir": True, "--agents": True, "--settings": True,
+                 "--input-format": True, "--include-partial-messages": False, "--fork-session": False, "--plugin-dir": True}
+EMPTY_MCP = ('{"mcpServers":{}}', '{"mcpServers": {}}')
+# The Claude Code CLI's own usage-limit / auth-failure texts (as printed by claude-code 2.1.x).
+QUOTA_TEXT_RE = re.compile(r"You['’]ve hit your (?P<what>[^\n·]*?limit)(?:\s*·\s*resets\s+(?P<reset>[^\n]+?))?\s*$", re.M)
+AUTH_TEXT_RE = re.compile(r"^(?:Failed to authenticate\b|Please run /login\b|Login expired\b|Not logged in\b|Invalid API key\b)"
+                          r"|OAuth (?:session expired|token has been revoked|token expired|authentication)", re.I | re.M)
+
+
+def parse_argv(argv):
+    """-> dict(flags={flag: value|True}, prompt, call_site, agentic=[why], unknown=[flag], forward=argv minus gclaude flags)."""
+    flags, positional, agentic, unknown, forward = {}, [], [], [], []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        name, val = (a.split("=", 1) + [None])[:2] if a.startswith("--") and "=" in a else (a, None)
+        if name in VALUE_FLAGS or (name in AGENTIC_FLAGS and AGENTIC_FLAGS[name]):
+            if val is None:
+                val = argv[i + 1] if i + 1 < len(argv) else ""
+                i += 1
+            if name in AGENTIC_FLAGS:
+                agentic.append(name)
+            elif name != "--call-site":
+                flags[name] = val
+            if name != "--call-site":
+                forward += [name, val] if "=" not in a else [a]
+            else:
+                flags["--call-site"] = val
+        elif name in BOOL_FLAGS or name in AGENTIC_FLAGS:
+            if name in AGENTIC_FLAGS:
+                agentic.append(name)
+            flags[name] = True
+            forward.append(a)
+        elif a.startswith("-") and a != "-":
+            unknown.append(name)
+            forward.append(a)
+        else:
+            positional.append(a)
+            forward.append(a)
+        i += 1
+    if not (flags.get("-p") or flags.get("--print")):
+        agentic.append("no -p (interactive session)")
+    tools = flags.get("--tools")
+    if tools is None:
+        agentic.append("tools on (no --tools \"\")")
+    elif tools.strip():
+        agentic.append(f"--tools {tools!r}")
+    mcp = flags.get("--mcp-config")
+    if mcp is not None and mcp.strip() not in EMPTY_MCP:
+        agentic.append("--mcp-config with servers")
+    if flags.get("--output-format") not in (None, "text", "json"):
+        agentic.append(f"--output-format {flags['--output-format']}")
+    return {"flags": flags, "prompt": " ".join(positional) if positional else None, "agentic": agentic, "unknown": unknown,
+            "forward": forward}
+
+
+# ---------------------------------------------------------------------------------------------------------------- settings
+# With no settings file at all, every call goes to the real claude unchanged and nothing is metered.
+NO_SETTINGS = {"default": {"route": "subscription"}}
+
+
+def _expand(v):
+    return os.path.expanduser(v) if isinstance(v, str) else v
+
+
+def load_settings(path=None):
+    """$GCLAUDE_SETTINGS (or `path`), else gclaude.json beside this file, else NO_SETTINGS. Keys starting with '_' are
+    comments. A leading ~ in a path setting is expanded."""
+    p = path or os.environ.get("GCLAUDE_SETTINGS")
+    if not p and not SETTINGS_FILE.exists():
+        return dict(NO_SETTINGS)
+    d = json.loads(pathlib.Path(_expand(p) if p else SETTINGS_FILE).read_text())
+    d = {k: v for k, v in d.items() if not k.startswith("_")}
+    for k in ("meter_log", "state_file", "gaents_settings_file", "real_claude"):
+        d[k] = _expand(d.get(k))
+    d["stop_files"] = [_expand(x) for x in d.get("stop_files") or []]
+    for k in ("cache", "cli_route"):
+        if isinstance(d.get(k), dict):
+            d[k] = {kk: (_expand(vv) if kk in ("dir", "cwd", "tmp_dir") else vv) for kk, vv in d[k].items()}
+    return d
+
+
+def site_policy(site, s):
+    """The first `sites` entry whose key equals the call site or matches it as a glob (settings order), else `default`."""
+    sites = s.get("sites") or {}
+    if site in sites:
+        return {**(s.get("default") or {}), **sites[site], "matched": site}
+    for k, v in sites.items():
+        if not k.startswith("_") and fnmatch.fnmatchcase(site, k):
+            return {**(s.get("default") or {}), **v, "matched": k}
+    return {**(s.get("default") or {"route": "subscription"}), "matched": "default"}
+
+
+def call_site(parsed):
+    cs = os.environ.get("GCLAUDE_CALL_SITE") or parsed["flags"].get("--call-site")
+    if cs:
+        return cs, "env" if os.environ.get("GCLAUDE_CALL_SITE") else "flag"
+    try:
+        argv = pathlib.Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0")
+        argv = [x.decode(errors="replace") for x in argv if x]
+        cwd = os.readlink(f"/proc/{os.getppid()}/cwd")
+        for x in argv[1:3]:                     # `python3 path/script.py ...` / `bash script.sh`: the script's absolute path
+            if not x.startswith("-") and os.path.isfile(os.path.join(cwd, x)):
+                return "auto:" + os.path.normpath(os.path.join(cwd, x)), "parent"
+        return "auto:" + os.path.basename(argv[0] if argv else "?"), "parent"
+    except OSError:
+        return "auto:?", "parent"
+
+
+def real_claude(s):
+    """The real claude binary: $GCLAUDE_REAL_CLAUDE, else settings real_claude, else the first `claude` on PATH that is not
+    this file (so gclaude can be installed as a `claude` shim without calling itself)."""
+    c = os.environ.get("GCLAUDE_REAL_CLAUDE") or s.get("real_claude")
+    if c:
+        return c
+    me = os.path.realpath(__file__)
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, "claude")
+        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) != me:
+            return p
+    return shutil.which("claude") or "claude"
+
+
+# ---------------------------------------------------------------------------------------------------------------- state
+def _locked_json(path, fn):
+    """Read-modify-write a small JSON state file under an exclusive lock; fn(dict) -> (new dict, return value)."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        raw = os.read(fd, 1 << 20)
+        try:
+            d = json.loads(raw.decode() or "{}")
+        except ValueError:
+            d = {}
+        new, ret = fn(d)
+        if new is not None:
+            os.lseek(fd, 0, 0)
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps(new).encode())
+        return ret
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _today():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def cash_spent_today(s, site):
+    if not s.get("state_file"):
+        return 0.0
+    return _locked_json(s["state_file"], lambda d: (None, float(((d.get("cash") or {}).get(_today()) or {}).get(site) or 0)))
+
+
+def add_cash(s, site, usd):
+    if not s.get("state_file") or not usd:
+        return
+
+    def f(d):
+        day = _today()
+        cash = {day: (d.get("cash") or {}).get(day) or {}}          # only today's totals are kept
+        cash[day][site] = round(float(cash[day].get(site) or 0) + float(usd), 6)
+        return {**d, "cash": cash}, None
+    _locked_json(s["state_file"], f)
+
+
+def limit_open_until(s):
+    if not s.get("state_file"):
+        return None
+    u = _locked_json(s["state_file"], lambda d: (None, d.get("limit_until")))
+    return u if u and u > time.time() else None
+
+
+def note_limit(s, why):
+    if s.get("state_file") and s.get("limit_memo_seconds"):
+        until = time.time() + float(s["limit_memo_seconds"])
+        _locked_json(s["state_file"], lambda d: ({**d, "limit_until": until, "limit_why": why[:200]}, None))
+
+
+def meter(s, row):
+    if not s.get("meter_log"):
+        return
+    try:
+        joins = {k: os.environ[v] for k, v in (s.get("meter_join_env") or {}).items() if os.environ.get(v)}
+        line = (json.dumps({"ts": time.time(), **joins, **row}) + "\n").encode()
+        os.makedirs(os.path.dirname(s["meter_log"]) or ".", exist_ok=True)
+        fd = os.open(s["meter_log"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.write(fd, line)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------------------------- subscription
+def run_subscription(s, argv_forward, stdin_bytes, capture):
+    """Run the real claude. capture=False: stdout/stderr inherited (stream-json, agentic). Returns (rc, out, err, secs)."""
+    cmd = [real_claude(s)] + argv_forward
+    t0 = time.time()
+    if not capture:
+        r = subprocess.run(cmd, input=stdin_bytes, stdin=None if stdin_bytes is not None else sys.stdin)
+        return r.returncode, None, None, time.time() - t0
+    if stdin_bytes is None:
+        r = subprocess.run(cmd, stdin=sys.stdin, capture_output=True)
+    else:
+        r = subprocess.run(cmd, input=stdin_bytes, capture_output=True)
+    return r.returncode, r.stdout, r.stderr, time.time() - t0
+
+
+def envelope_of(out):
+    try:
+        d = json.loads(out.decode())
+        return d if isinstance(d, dict) else None
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        return None
+
+
+def limit_kind(rc, out, err):
+    """'quota' | 'auth' | None for a finished subscription call (only a failed call is considered)."""
+    env = envelope_of(out or b"")
+    failed = rc != 0 or (env or {}).get("is_error")
+    if not failed:
+        return None
+    text = "\n".join(str(x) for x in ((env or {}).get("result"), (out or b"").decode(errors="replace"),
+                                         (err or b"").decode(errors="replace")) if x)
+    status = (env or {}).get("api_error_status")
+    if QUOTA_TEXT_RE.search(text) or status == 429:
+        return "quota"
+    if status == 401 or AUTH_TEXT_RE.search(text):
+        return "auth"
+    return None
+
+
+MODEL_FAMILIES = ("haiku", "sonnet", "opus", "fable")
+_ID_SUFFIX_RE = re.compile(r"\[[^\]]*\]$")
+
+
+def _model_matches(key, asked):
+    """True when modelUsage key `key` is the model the caller asked for: full id, id without a [suffix] ('[1m]'),
+    or an alias family (haiku/sonnet/opus/fable -> claude-<family>-...)."""
+    k, a = str(key), str(asked).strip()
+    if not a:
+        return False
+    kb, ab = _ID_SUFFIX_RE.sub("", k), _ID_SUFFIX_RE.sub("", a)
+    if k == a or kb == ab:
+        return True
+    return ab.lower() in MODEL_FAMILIES and kb.lower().startswith(f"claude-{ab.lower()}-")
+
+
+def main_model(model_usage, usage=None, asked=None):
+    """-> (model, basis): the call's main model from a claude -p envelope's modelUsage.
+    WebSearch/WebFetch helper models (e.g. Haiku summarising results) can out-emit the main model, so 'most output
+    tokens' alone mislabels Sonnet/Opus calls. Rules, in order:
+      asked       - exactly one key matches the asked --model;
+      usage_match - exactly one key's input/output tokens equal the envelope's top-level usage;
+      most_output - previous behaviour (most outputTokens)."""
+    mu = model_usage or {}
+    if not mu:
+        return None, None
+    if asked:
+        hits = [k for k in mu if _model_matches(k, asked)]
+        if len(hits) == 1:
+            return hits[0], "asked"
+    u = usage or {}
+    if u.get("input_tokens") is not None and u.get("output_tokens") is not None:
+        hits = [k for k in mu if (mu[k] or {}).get("inputTokens") == u.get("input_tokens")
+                and (mu[k] or {}).get("outputTokens") == u.get("output_tokens")]
+        if len(hits) == 1:
+            return hits[0], "usage_match"
+    return max(mu, key=lambda k: (mu[k] or {}).get("outputTokens", 0)), "most_output"
+
+
+def sub_meter_fields(out, fmt, asked=None):
+    env = envelope_of(out) if fmt == "json" and out else None
+    if not env:
+        return {}
+    u = env.get("usage") or {}
+    model, basis = main_model(env.get("modelUsage"), u, asked)
+    return {"model_reported": model, "model_reported_basis": basis,
+            "input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens"),
+            "cache_read_input_tokens": u.get("cache_read_input_tokens"),
+            "cache_creation_input_tokens": u.get("cache_creation_input_tokens"),
+            "cost_usd": env.get("total_cost_usd"), "is_error": env.get("is_error"),
+            "api_error_status": env.get("api_error_status"), "session_id": env.get("session_id")}
+
+
+# ---------------------------------------------------------------------------------------------------------------- gaents
+def _read_file(p):
+    return pathlib.Path(p).read_text()
+
+
+def build_messages(parsed, stdin_text):
+    f = parsed["flags"]
+    system = f.get("--system-prompt")
+    if f.get("--system-prompt-file"):
+        system = _read_file(f["--system-prompt-file"])
+    app = f.get("--append-system-prompt")
+    if f.get("--append-system-prompt-file"):
+        app = _read_file(f["--append-system-prompt-file"])
+    if app:
+        system = (system + "\n\n" + app) if system else app
+    schema = f.get("--json-schema")
+    if schema:
+        system = ((system + "\n\n") if system else "") + (
+            "Answer with ONE JSON value and nothing else (no prose, no code fence). It must validate against this JSON Schema:\n"
+            + schema)
+    # Prompt argument and piped stdin together: the argument first, then stdin (as observed on the claude CLI).
+    user = "\n\n".join(x for x in (parsed["prompt"], stdin_text) if x and x.strip())
+    msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": user}]
+    return msgs
+
+
+def parse_json_answer(text):
+    t = (text or "").strip()
+    if t.startswith("```"):
+        t = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", t)
+    try:
+        return json.loads(t), True
+    except ValueError:
+        pass
+    for o, c in (("{", "}"), ("[", "]")):
+        i, j = t.find(o), t.rfind(c)
+        if 0 <= i < j:
+            try:
+                return json.loads(t[i:j + 1]), True
+            except ValueError:
+                continue
+    return None, False
+
+
+STOP_MAP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use", "content_filter": "refusal"}
+
+
+def gaents_envelope(r, alias, schema, secs, route):
+    """A claude -p --output-format json envelope for one gaents Result (same keys callers read)."""
+    u = r.usage or {}
+    pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
+    ctok = int(getattr(r, "cached_tokens", None) or 0)
+    reported = r.model_reported or alias
+    finish = (((r.body or {}).get("choices") or [{}])[0] or {}).get("finish_reason")
+    env = {"type": "result", "subtype": "success", "is_error": False, "api_error_status": None,
+           "duration_ms": int(secs * 1000), "duration_api_ms": r.latency_ms, "num_turns": 1, "result": r.text,
+           "stop_reason": STOP_MAP.get(finish, finish), "session_id": str(uuid.uuid4()),
+           "total_cost_usd": r.price_usd, "cost_basis": "gaents_account_usd",
+           "usage": {"input_tokens": pt, "output_tokens": ct, "cache_creation_input_tokens": 0, "cache_read_input_tokens": ctok},
+           "modelUsage": {reported: {"inputTokens": pt, "outputTokens": ct, "cacheReadInputTokens": ctok, "cacheCreationInputTokens": 0,
+                                     "costUSD": r.price_usd, "costBasis": "gaents"}},
+           "permission_denials": [], "uuid": str(uuid.uuid4()),
+           "gaents": {"route": route, "alias": alias, "served_family": r.served_family, "model_reported": r.model_reported,
+                      "proof": r.proof, "price_usd": r.price_usd, "base_url": r.base_url,
+                      "cached_tokens": getattr(r, "cached_tokens", None), "cache_discount_usd": getattr(r, "cache_discount_usd", None)}}
+    if schema:
+        obj, ok = parse_json_answer(r.text)
+        if ok:
+            env["structured_output"] = obj
+        else:
+            env.update(subtype="error_max_structured_output_retries", is_error=True)
+    return env
+
+
+def resolve_alias(spec, parsed, s):
+    """'gaents:<alias>' -> alias; 'gaents:same' -> the caller's --model through model_map."""
+    a = spec.split(":", 1)[1] if spec.startswith("gaents:") else spec
+    if a == "same":
+        m = parsed["flags"].get("--model") or "_default"
+        return (s.get("model_map") or {}).get(m)
+    return a
+
+
+def cache_system_wanted(pol, alias, s):
+    """Mark the system prompt for provider prompt caching? Site `cache_system_prompt` true/false wins; null/absent = true when
+    the alias matches settings cache_system_prompt_aliases (default claude-* families), else false."""
+    v = pol.get("cache_system_prompt")
+    if v is not None:
+        return bool(v)
+    return any(fnmatch.fnmatch(alias or "", g) for g in (s.get("cache_system_prompt_aliases") or []))
+
+
+def mark_system_cache(msgs):
+    """System message -> OpenAI content-parts form with Anthropic cache_control (the OpenAI-compatible shape). True if marked."""
+    for m in msgs:
+        if m["role"] == "system" and isinstance(m["content"], str) and m["content"]:
+            m["content"] = [{"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}]
+            return True
+    return False
+
+
+EFFORT_DEFAULTS = {"body_key": "reasoning_effort", "send_on_gaents": True, "not_applied_path": ["gaents", "effort_not_applied"],
+                   "site_pin_key": "effort", "site_pin_overrides_caller": False, "pin_forward_to_subscription": True,
+                   "warn_stderr": True, "warn_format": "gclaude: effort {requested!r} NOT applied by the gate on {alias} ({detail})"}
+
+
+def effort_conf(s):
+    """settings `effort` over EFFORT_DEFAULTS (the shipped defaults; gclaude.json is where an admin changes them)."""
+    return {**EFFORT_DEFAULTS, **(s.get("effort") or {})}
+
+
+def apply_effort(parsed, pol, s):
+    """The effort this call asks for -> (effort | None, source). Caller's --effort, or the site's pin (settings effort.site_pin_key)
+    when the caller gave none (or always, with effort.site_pin_overrides_caller). A pin that wins is written into parsed flags and,
+    with effort.pin_forward_to_subscription, into the argv forwarded to the real claude."""
+    ec = effort_conf(s)
+    asked = parsed["flags"].get("--effort") or None
+    pin = pol.get(ec["site_pin_key"]) if ec.get("site_pin_key") else None
+    if not pin or (asked and not ec.get("site_pin_overrides_caller")):
+        return asked, ("flag" if asked else None)
+    pin = str(pin)
+    parsed["flags"]["--effort"] = pin
+    fwd, out, i = parsed["forward"], [], 0
+    while i < len(fwd):                       # drop the caller's --effort (both forms) before adding the pin
+        if fwd[i] == "--effort":
+            i += 2
+            continue
+        if fwd[i].startswith("--effort="):
+            i += 1
+            continue
+        out.append(fwd[i])
+        i += 1
+    if ec.get("pin_forward_to_subscription"):
+        out = ["--effort", pin] + out
+    parsed["forward"] = out
+    return pin, "site_pin"
+
+
+def _dig(d, path):
+    for k in path or []:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+def run_gaents(s, pol, alias, parsed, stdin_text, site, route_label):
+    """One gaents chat call. Returns (envelope | None, error dict | None, secs)."""
+    gs = gaents.load_settings(s.get("gaents_settings_file"), overrides=s.get("gaents"))
+    msgs = build_messages(parsed, stdin_text)
+    cache_req = mark_system_cache(msgs) if cache_system_wanted(pol, alias, s) else False
+    hdrs = {"X-Gaents-Failover": pol["failover"]} if pol.get("failover") else {}
+    if site and s.get("send_call_site_header", True):   # tell the gateway which call site this is (per-site settings read it)
+        hdrs["X-Gaents-Call-Site"] = str(site)[:200]
+    prio = pol.get("priority") or os.environ.get("GCLAUDE_PRIORITY")
+    if prio:                 # site option `priority` (e.g. "high") or env GCLAUDE_PRIORITY; absent = no header. Some gate
+        hdrs["X-Gaents-Priority"] = str(prio).strip()[:40]   # aliases are escalation-only and read this header
+    for env_name, header in (("GCLAUDE_USER", "X-Gaents-User"), ("GCLAUDE_SESSION", "X-Gaents-Session")):
+        if os.environ.get(env_name):     # per-user / per-session attribution at the routing layer
+            hdrs[header] = os.environ[env_name].strip()[:200]
+    opts = dict(pol.get("chat_opts") or {})
+    ec = effort_conf(s)
+    effort = parsed["flags"].get("--effort") or None
+    effort_sent = bool(effort and ec.get("send_on_gaents") and ec.get("body_key"))
+    if effort_sent:                 # the gate reads per-request effort from the body (settings effort.body_key)
+        opts[ec["body_key"]] = effort
+    t0 = time.time()
+    try:
+        r = gaents.chat(alias, msgs, agent=pol.get("gaents_agent") or s.get("gaents_agent") or "default", module=site, settings=gs,
+                        headers=hdrs, **opts)
+    except gaents.GaentsError as e:
+        err = {"status": e.status, "code": e.code, "message": str(e.message)[:300], "proof": e.proof}
+        eb = (e.body or {}).get("error") if isinstance(e.body, dict) else None
+        if isinstance(eb, dict):        # the gate's own facts (e.g. cap / spent / window on account_cap), minus code/message
+            extra = {k: v for k, v in eb.items() if k not in ("code", "message")}
+            if extra:
+                err["detail"] = extra
+        return None, err, time.time() - t0
+    except Exception as e:  # noqa: BLE001 - network errors: a failed route, never a crash of the caller
+        return None, {"status": 0, "code": type(e).__name__, "message": str(e)[:300]}, time.time() - t0
+    secs = time.time() - t0
+    env = gaents_envelope(r, alias, parsed["flags"].get("--json-schema"), secs, route_label)
+    env["gaents"]["cache_system_prompt"] = cache_req
+    ena = _dig(r.body, ec.get("not_applied_path")) if effort else None
+    env["gaents"].update(effort_requested=effort, effort_sent=effort_sent,
+                         effort_applied=(None if not effort else False if (ena or not effort_sent) else True),
+                         effort_applied_basis=(None if not effort else "gate reported effort_not_applied" if ena else
+                                               "not sent (settings effort)" if not effort_sent else
+                                               "sent; gate reported no effort_not_applied"),
+                         effort_not_applied=ena)
+    if effort and (ena or not effort_sent) and ec.get("warn_stderr"):
+        detail = json.dumps(ena, sort_keys=True)[:300] if ena else "not sent: settings effort.send_on_gaents/body_key"
+        try:
+            msg = ec["warn_format"].format(requested=effort, alias=alias, site=site, detail=detail)
+        except (KeyError, IndexError, ValueError):
+            msg = f"gclaude: effort {effort!r} NOT applied on {alias} ({detail})"
+        sys.stderr.write(msg.rstrip("\n") + "\n")
+        sys.stderr.flush()
+    return env, None, secs
+
+
+def emit_gaents(env, fmt):
+    if fmt == "json":
+        sys.stdout.write(json.dumps(env) + "\n")
+    else:
+        if env.get("is_error"):
+            sys.stderr.write((env.get("result") or "error") + "\n")
+        else:
+            sys.stdout.write((env.get("result") or "") + "\n")
+    sys.stdout.flush()
+    return 1 if env.get("is_error") else 0
+
+
+def emit_gaents_error(err, fmt, alias):
+    msg = f"gaents {alias}: {err['status']} {err['code']}: {err['message']}"
+    if fmt == "json":
+        sys.stdout.write(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": msg,
+                                     "api_error_status": err["status"] or None, "total_cost_usd": 0, "usage": {},
+                                     "session_id": str(uuid.uuid4()), "gaents": {"alias": alias, **err}}) + "\n")
+    else:
+        sys.stderr.write(msg + "\n")
+    return 1
+
+
+# ---------------------------------------------------------------------------------------------------------------- stop files
+def stop_hit(s):
+    """The first existing stop file (settings stop_files) or None. A stop file means: no PAID route (gateway account
+    balance) for this call; the subscription and cli: routes are not paid and stay open."""
+    for p in s.get("stop_files") or []:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+def is_refusal(err, s):
+    """True when a gaents error is a REFUSAL (no balance, 402, stop, cap, capacity) rather than a bad request."""
+    r = s.get("refusal") or {}
+    return (err.get("status") in (r.get("statuses") or [])) or (err.get("code") in (r.get("codes") or []))
+
+
+def is_gate_cap(err, s):
+    """True when the gate refused at the caller's PER-USER cap (settings gate_cap; caps live at the gate)."""
+    g = s.get("gate_cap") or {}
+    return bool(err) and err.get("status") in (g.get("statuses") or []) and err.get("code") in (g.get("codes") or [])
+
+
+def emit_gate_cap(ctx, alias, err, secs, why):
+    """The per-user cap refusal as a YIELD: exit settings gate_cap.exit_code (75 = EX_TEMPFAIL), subtype gate_cap. No other
+    paid route is tried. The meter row carries the gate's cap facts (err.detail) so the owner sees why."""
+    s, fmt = ctx["s"], ctx["fmt"]
+    g = s.get("gate_cap") or {}
+    rc, sub = int(g.get("exit_code", 75)), g.get("subtype") or "gate_cap"
+    ctx["chain"].append({"route": f"gaents:{alias}", "error": err, "latency_ms": int(secs * 1000)})
+    meter(s, {**ctx["base"], "route_taken": "none", "why": "gate_cap", "why_detail": why, "alias": alias,
+              "gate_cap": err.get("detail") or {}, "error": err, "latency_ms": int(secs * 1000), "rc": rc, "cost_usd": 0,
+              "chain": ctx["chain"]})
+    msg = f"gaents {alias}: per-user cap reached at the gate ({err['status']} {err['code']}): {err['message']}"
+    if fmt == "json":
+        sys.stdout.write(json.dumps({"type": "result", "subtype": sub, "is_error": True, "result": msg,
+                                     "api_error_status": err["status"] or None, "total_cost_usd": 0, "usage": {},
+                                     "session_id": str(uuid.uuid4()), "gaents": {"alias": alias, **err}}) + "\n")
+    else:
+        sys.stderr.write(msg + "\n")
+    sys.stdout.flush()
+    return rc
+
+
+def client_cap(pol):
+    """The site's client-side daily cash cap, or None. cap_at_gate: true = none here (the gate enforces the per-user cap)."""
+    return None if pol.get("cap_at_gate") else pol.get("daily_cash_cap_usd")
+
+
+def recipe_hash(parsed, stdin_text):
+    """sha256 over what the call asks (argv as forwarded + stdin when gclaude read it). Scope says which."""
+    import hashlib
+    blob = json.dumps({"argv": parsed["forward"], "stdin": stdin_text}, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+# ---------------------------------------------------------------------------------------------------------------- generic envelope
+def text_envelope(text, is_error, schema, secs, cost_usd, cost_basis, key, info, model=None, usage=None):
+    """A claude -p json envelope for a non-claude answer (cli:<tool>, ensemble arms). Same keys callers read."""
+    u = usage or {}
+    env = {"type": "result", "subtype": "success", "is_error": bool(is_error), "api_error_status": None,
+           "duration_ms": int(secs * 1000), "duration_api_ms": int(secs * 1000), "num_turns": 1, "result": text or "",
+           "stop_reason": "end_turn", "session_id": str(uuid.uuid4()), "total_cost_usd": cost_usd, "cost_basis": cost_basis,
+           "usage": {"input_tokens": int(u.get("input_tokens") or 0), "output_tokens": int(u.get("output_tokens") or 0),
+                     "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+           "modelUsage": ({model: {"inputTokens": int(u.get("input_tokens") or 0), "outputTokens": int(u.get("output_tokens") or 0),
+                                   "costUSD": cost_usd, "costBasis": cost_basis}} if model else {}),
+           "permission_denials": [], "uuid": str(uuid.uuid4()), key: info}
+    if schema and not env["is_error"]:
+        obj, ok = parse_json_answer(text)
+        if ok:
+            env["structured_output"] = obj
+        else:
+            env.update(subtype="error_max_structured_output_retries", is_error=True)
+    return env
+
+
+# ---------------------------------------------------------------------------------------------------------------- cache
+def cache_conf(pol, s):
+    """The site's cache settings merged over settings `cache` (None = cache off for this site). Opt-in per site."""
+    c = pol.get("cache")
+    if not c:
+        return None
+    return {**(s.get("cache") or {}), **(c if isinstance(c, dict) else {})}
+
+
+def cache_blocker(pol, why):
+    """Why this call must not use the cache (None = cacheable). Only calls gclaude routes by policy (non-agentic, known flags)
+    with deterministic settings; an owner opts a site in knowing claude -p itself is not deterministic."""
+    if why != "policy":
+        return why
+    t = (pol.get("chat_opts") or {}).get("temperature")
+    if t not in (None, 0, 0.0):
+        return f"chat_opts.temperature {t} (not deterministic)"
+    return None
+
+
+def cache_key(base, pol):
+    import hashlib
+    blob = json.dumps([base["recipe_hash"], pol.get("route"), pol.get("arms"), pol.get("cli_model")], sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def cache_get(cc, key):
+    f = pathlib.Path(_expand(cc["dir"])) / f"{key}.json"
+    try:
+        d = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+    ttl = cc.get("ttl_s")
+    if ttl is not None and time.time() - float(d.get("ts") or 0) > float(ttl):
+        return None
+    return d
+
+
+def cache_put(cc, key, row):
+    try:
+        d = pathlib.Path(_expand(cc["dir"]))
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        tmp = d / f".{key}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(row))
+        os.replace(tmp, d / f"{key}.json")
+        return True
+    except OSError:
+        return False
+
+
+class _TeeBytes:
+    def __init__(self, real):
+        self.real, self.data = real, bytearray()
+
+    def write(self, b):
+        self.data += b
+        return self.real.write(b)
+
+    def flush(self):
+        self.real.flush()
+
+
+class _Tee:
+    """Wraps sys.stdout so a route's emitted answer (text or bytes) is recorded for the cache while it is written."""
+    def __init__(self, real):
+        self.real = real
+        self.buffer = _TeeBytes(real.buffer)
+
+    def write(self, t):
+        self.real.flush()
+        self.buffer.data += t.encode()
+        n = self.real.write(t)
+        self.real.flush()
+        return n
+
+    def flush(self):
+        self.real.flush()
+
+    def __getattr__(self, k):
+        return getattr(self.real, k)
+
+
+def cache_hit_emit(hit, fmt):
+    """Replay a cached answer. A json envelope says it came from the cache and costs 0 now (the original cost stays visible)."""
+    out = hit["stdout"]
+    if fmt == "json":
+        env = envelope_of(out.encode())
+        if env is not None:
+            env["gclaude_cache"] = {"hit": True, "key": hit["key"], "age_s": round(time.time() - hit["ts"], 1),
+                                    "original_route": hit.get("route_taken"), "original_cost_usd": env.get("total_cost_usd")}
+            env["total_cost_usd"] = 0
+            out = json.dumps(env) + "\n"
+    sys.stdout.write(out)
+    sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------- cli:<tool>
+def cli_prompt(parsed, stdin_text, tool_conf):
+    """(system or None, user text). Tools without a system flag get the system text folded into the prompt."""
+    msgs = build_messages(parsed, stdin_text)
+    system = next((m["content"] for m in msgs if m["role"] == "system"), None)
+    user = msgs[-1]["content"]
+    if system and not tool_conf.get("system_flag"):
+        return None, f"{system}\n\n---\n\n{user}"
+    return system, user
+
+
+def _cli_parse(tool_conf, out, out_file):
+    """(text | None, error message | None, usage dict) from one CLI run, per the tool's `parse` setting."""
+    p = tool_conf.get("parse") or {"kind": "text"}
+    raw = (out or b"").decode(errors="replace")
+    if p.get("kind") == "file":
+        try:
+            t = pathlib.Path(out_file).read_text()
+        except OSError:
+            t = ""
+        return (t.strip() or None), (None if t.strip() else "no answer written"), {}
+    if p.get("kind") == "json":
+        objs = []
+        for chunk in [raw.strip()] + [l for l in raw.splitlines() if l.strip().startswith("{")]:
+            try:
+                o = json.loads(chunk)
+                if isinstance(o, dict):
+                    objs.append(o)
+            except ValueError:
+                continue
+        for o in objs:
+            if o.get("type") == "error" or (o.get("error") and not any(isinstance(o.get(k), str) for k in p.get("text_keys") or [])):
+                e = o.get("message") or o.get("error")
+                return None, (e if isinstance(e, str) else json.dumps(e))[:300], {}
+            for k in p.get("text_keys") or ["result", "response", "text"]:
+                if isinstance(o.get(k), str):
+                    u = o.get("usage") or {}
+                    return o[k], None, {"input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens")}
+        return None, "no parseable JSON answer", {}
+    return (raw.strip() or None), (None if raw.strip() else "empty output"), {}
+
+
+def run_cli(s, pol, tool, parsed, stdin_text, site):
+    """One-shot run of a locally installed CLI (settings cli_tools.<tool>). Returns (envelope | None, error | None, secs, info).
+    Success is judged by parsed output, never the exit code alone (gemini can exit 0 while asking for a login)."""
+    cr = s.get("cli_route") or {}
+    tc = (s.get("cli_tools") or {}).get(tool)
+    info = {"tool": tool}
+    if not tc:
+        return None, {"status": 0, "code": "cli_unknown_tool", "message": f"no cli_tools.{tool} in settings"}, 0.0, info
+    exe = shutil.which(tc["cmd"][0]) or (tc["cmd"][0] if os.path.isfile(tc["cmd"][0]) and os.access(tc["cmd"][0], os.X_OK) else None)
+    if not exe:
+        return None, {"status": 0, "code": "cli_absent", "message": f"{tc['cmd'][0]} not installed on this box"}, 0.0, info
+    system, user = cli_prompt(parsed, stdin_text, tc)
+    cwd = pathlib.Path(cr.get("cwd") or (HERE / "cli-cwd"))
+    cwd.mkdir(parents=True, exist_ok=True)
+    tmpd = pathlib.Path(cr.get("tmp_dir") or cwd)
+    tag = uuid.uuid4().hex[:10]
+    prompt_file, out_file = tmpd / f".gclaude-{tag}.prompt", tmpd / f".gclaude-{tag}.out"
+    via = tc.get("prompt_via") or "stdin"
+    max_arg = int(cr.get("max_arg_bytes") or 100000)
+    if via == "arg" and len(user.encode()) > max_arg:
+        via = tc.get("prompt_via_long") or "stdin"
+    cmd, stdin_data = [], None
+    for a in tc["cmd"]:
+        if a == "{prompt}":
+            if via == "arg":
+                cmd.append(user)
+            elif via == "stdin":
+                cmd.append("")
+                stdin_data = user.encode()
+            else:
+                cmd.append("")
+        elif a == "{prompt_file}":
+            cmd.append(str(prompt_file))
+        elif a == "{out_file}":
+            cmd.append(str(out_file))
+        else:
+            cmd.append(a)
+    cmd[0] = exe
+    if via == "stdin" and stdin_data is None:
+        stdin_data = user.encode()
+    if via == "file":
+        prompt_file.write_text(user)
+    model = pol.get("cli_model") or tc.get("default_model")
+    if model and tc.get("model_flag"):
+        cmd += [tc["model_flag"], model]
+    if system and tc.get("system_flag"):
+        cmd += [tc["system_flag"], system]
+    schema = parsed["flags"].get("--json-schema")
+    if schema and tc.get("schema_flag"):
+        cmd += [tc["schema_flag"], schema]
+    info.update(model=model, prompt_via=via)
+    timeout = float(pol.get("timeout_s") or tc.get("timeout_s") or cr.get("timeout_s") or 300)
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=stdin_data if stdin_data is not None else b"", capture_output=True, cwd=str(cwd),
+                           timeout=timeout, stdin=None)
+        out, err, rc = r.stdout, r.stderr, r.returncode
+    except subprocess.TimeoutExpired:
+        for f in (prompt_file, out_file):
+            f.unlink(missing_ok=True)
+        return None, {"status": 0, "code": "cli_timeout", "message": f"no answer in {timeout:g}s"}, time.time() - t0, info
+    except OSError as e:
+        return None, {"status": 0, "code": "cli_exec_failed", "message": str(e)[:300]}, time.time() - t0, info
+    secs = time.time() - t0
+    text, emsg, usage = _cli_parse(tc, out, out_file)
+    for f in (prompt_file, out_file):
+        f.unlink(missing_ok=True)
+    info["rc"] = rc
+    blob = "\n".join(x.decode(errors="replace") for x in (out or b"", err or b""))
+    auth_re = cr.get("auth_error_regex")
+    if auth_re and re.search(auth_re, blob, re.I):
+        return None, {"status": 0, "code": "cli_auth", "message": f"{tool} is not logged in on this box ({re.search(auth_re, blob, re.I).group(0)})"}, secs, info
+    if text is None or (rc != 0 and tc.get("rc_must_be_zero", True)):
+        tail = (err or b"").decode(errors="replace").strip().splitlines()[-1:] or [""]
+        return None, {"status": 0, "code": "cli_failed", "message": (emsg or f"rc {rc}") + (f": {tail[0][:200]}" if tail[0] else "")}, secs, info
+    cost_basis = tc.get("cost_basis") or f"cli_subscription:{tool}"
+    env = text_envelope(text, False, schema, secs, 0, cost_basis, "cli", info, model=model or tool, usage=usage)
+    return env, None, secs, info
+
+
+# ---------------------------------------------------------------------------------------------------------------- ensemble
+def run_arm(spec, ctx, pol):
+    """One ensemble arm -> (envelope | None, error | None, secs, cost_usd, cost_basis). Arms: subscription, gaents:<alias>,
+    cli:<tool>. Paid arms obey stop files and the site's daily cash cap (checked once, before the run)."""
+    s, parsed, site, stdin_text = ctx["s"], ctx["parsed"], ctx["site"], ctx["stdin_text"]
+    schema = parsed["flags"].get("--json-schema")
+    if spec.startswith("gaents:"):
+        alias = resolve_alias(spec, parsed, s)
+        if not alias:
+            return None, {"status": 0, "code": "no_alias", "message": f"no model_map entry for {spec}"}, 0.0, 0, None
+        stop = stop_hit(s)
+        if stop:
+            return None, {"status": 0, "code": "stopped", "message": f"stop file {stop}"}, 0.0, 0, None
+        env, err, secs = run_gaents(s, {**pol, "chat_opts": pol.get("chat_opts")}, alias, parsed, stdin_text, site, "ensemble")
+        if err:
+            return None, err, secs, 0, "gaents_account_usd"
+        return env, None, secs, env["gaents"]["price_usd"] or 0, "gaents_account_usd"
+    if spec.startswith("cli:"):
+        env, err, secs, _ = run_cli(s, pol, spec[4:], parsed, stdin_text, site)
+        return env, err, secs, 0, f"cli_subscription:{spec[4:]}"
+    if spec == "subscription":
+        fwd = list(parsed["forward"])
+        want_json = "--output-format" in fwd
+        rc, out, err_b, secs = run_subscription(s, fwd, ctx["stdin_bytes"], True)
+        env = envelope_of(out) if want_json and ctx["fmt"] == "json" else None
+        if env is None:
+            text = (out or b"").decode(errors="replace").strip()
+            env = text_envelope(text, rc != 0 or not text, schema, secs, 0, "subscription_list_equivalent_usd", "subscription", {"rc": rc})
+        elif schema and "structured_output" not in env and not env.get("is_error"):
+            obj, ok = parse_json_answer(env.get("result"))
+            if ok:
+                env["structured_output"] = obj
+        if env.get("is_error"):
+            return None, {"status": env.get("api_error_status") or 0, "code": "subscription_error",
+                          "message": str(env.get("result"))[:300]}, secs, 0, "subscription_list_equivalent_usd"
+        return env, None, secs, float(env.get("total_cost_usd") or 0), "subscription_list_equivalent_usd"
+    return None, {"status": 0, "code": "bad_arm", "message": f"unknown arm {spec!r}"}, 0.0, 0, None
+
+
+def _answer_key(env, schema):
+    if schema and "structured_output" in env:
+        return json.dumps(env["structured_output"], sort_keys=True)
+    return re.sub(r"\s+", " ", (env.get("result") or "").strip().lower())
+
+
+def run_ensemble(ctx, pol):
+    """Run the site's arms in parallel; pick per `pick`: first_valid (first to finish with a valid answer; schema-parsed when
+    a schema is asked) or majority (most common answer among valid ones; ties -> earliest finished). Waits for every arm (cost is
+    the sum and every arm is logged). Returns (envelope | None, arms rows, chosen arm | None)."""
+    import concurrent.futures as cf
+    arms = list(pol.get("arms") or [])
+    schema = ctx["parsed"]["flags"].get("--json-schema")
+    t0 = time.time()
+    rows, done = [], []
+    timeout = float(pol.get("timeout_s") or (ctx["s"].get("ensemble") or {}).get("timeout_s") or 600)
+    with cf.ThreadPoolExecutor(max_workers=max(1, len(arms))) as ex:
+        futs = {ex.submit(run_arm, a, ctx, pol): a for a in arms}
+        try:
+            for f in cf.as_completed(futs, timeout=timeout):
+                a = futs[f]
+                try:
+                    env, err, secs, cost, basis = f.result()
+                except Exception as e:  # noqa: BLE001 - one arm crashing never sinks the call
+                    env, err, secs, cost, basis = None, {"status": 0, "code": type(e).__name__, "message": str(e)[:300]}, 0.0, 0, None
+                valid = env is not None and not env.get("is_error") and (not schema or "structured_output" in env)
+                row = {"arm": a, "ok": valid, "latency_ms": int(secs * 1000), "finished_ms": int((time.time() - t0) * 1000),
+                       "cost_usd": cost, "cost_basis": basis, "error": err,
+                       "answer_key": (__import__("hashlib").sha256(_answer_key(env, schema).encode()).hexdigest()[:12] if valid else None)}
+                rows.append(row)
+                if valid:
+                    done.append((a, env, row))
+        except cf.TimeoutError:
+            for f, a in futs.items():
+                if not f.done():
+                    rows.append({"arm": a, "ok": False, "error": {"status": 0, "code": "ensemble_timeout",
+                                                                   "message": f"no answer in {timeout:g}s"}, "cost_usd": 0})
+            ex.shutdown(wait=False, cancel_futures=True)
+    for a, env, row in done:
+        if row["cost_basis"] == "gaents_account_usd" and row["cost_usd"]:
+            add_cash(ctx["s"], ctx["site"], row["cost_usd"])
+    if not done:
+        return None, rows, None
+    pick = pol.get("pick") or "first_valid"
+    if pick == "majority":
+        counts = {}
+        for a, env, row in done:
+            counts[row["answer_key"]] = counts.get(row["answer_key"], 0) + 1
+        best = max(counts.values())
+        a, env, row = next(x for x in done if counts[x[2]["answer_key"]] == best)
+        agreement = best
+    else:
+        a, env, row = done[0]
+        agreement = sum(1 for x in done if x[2]["answer_key"] == row["answer_key"])
+    env = dict(env)
+    cash = round(sum(float(r.get("cost_usd") or 0) for r in rows if r.get("cost_basis") == "gaents_account_usd"), 8)
+    env["ensemble"] = {"pick": pick, "chosen": a, "agreement": agreement, "valid_arms": len(done), "arms": rows,
+                       "cash_cost_usd": cash}
+    env["total_cost_usd"] = round(sum(float(r.get("cost_usd") or 0) for r in rows), 8)
+    return env, rows, a
+
+
+# ---------------------------------------------------------------------------------------------------------------- main
+def decide(parsed, s, site):
+    """(route_to_take, policy, why) before any call: 'subscription' | 'gaents' | 'auto' | 'auto-reverse' | 'cli' | 'ensemble'."""
+    pol = site_policy(site, s)
+    route = pol.get("route") or "subscription"
+    if route == "subscription":
+        return "subscription", pol, "policy"
+    agentic = [x for x in parsed["agentic"] if not (pol.get("default_tools_ok") and x.startswith("tools on"))]
+    if agentic:
+        return "subscription", pol, "agentic: " + "; ".join(agentic)
+    if parsed["unknown"]:
+        return "subscription", pol, "unknown flag(s): " + " ".join(parsed["unknown"])
+    if route.startswith("gaents:"):
+        if not resolve_alias(route, parsed, s):
+            return "subscription", pol, f"no model_map entry for --model {parsed['flags'].get('--model')}"
+        return "gaents", pol, "policy"
+    if route == "auto":
+        return "auto", pol, "policy"
+    if route == "auto-reverse":
+        if not resolve_alias("gaents:" + (pol.get("primary") or "same"), parsed, s):
+            return "subscription", pol, f"auto-reverse: no model_map entry for --model {parsed['flags'].get('--model')}"
+        return "auto-reverse", pol, "policy"
+    if route.startswith("cli:") and route[4:]:
+        return "cli", pol, "policy"
+    if route == "ensemble":
+        if not pol.get("arms"):
+            return "subscription", pol, "ensemble: site has no arms"
+        return "ensemble", pol, "policy"
+    return "subscription", pol, f"unknown route {route!r}"
+
+
+def main(argv):
+    if argv == ["--gclaude-version"] or (argv == ["--version"] and os.path.basename(sys.argv[0]) != "claude"):
+        print(f"gclaude {__version__}")
+        return 0
+    if argv[:1] == ["--gclaude-summary"]:
+        return summary(argv[1:])
+    explain = argv[:1] == ["--gclaude-explain"]
+    if explain:
+        argv = argv[1:]
+    s = load_settings()
+    parsed = parse_argv(argv)
+    site, site_src = call_site(parsed)
+    route, pol, why = decide(parsed, s, site)
+    effort, effort_src = apply_effort(parsed, pol, s)
+    fmt = parsed["flags"].get("--output-format") or "text"
+    base = {"call_site": site, "call_site_source": site_src, "policy_matched": pol.get("matched"), "route_asked": pol.get("route"),
+            "model_requested": parsed["flags"].get("--model"), "output_format": fmt, "json_schema": bool(parsed["flags"].get("--json-schema")),
+            "effort_requested": effort, "effort_source": effort_src, "effort_applied": None}
+    if explain:
+        alias = (resolve_alias(pol.get("route", ""), parsed, s) if route == "gaents" else
+                 resolve_alias("gaents:" + (pol.get("primary") or "same"), parsed, s) if route == "auto-reverse" else pol.get("fallback"))
+        print(json.dumps({**base, "route": route, "why": why, "agentic": parsed["agentic"], "unknown": parsed["unknown"],
+                          "alias": alias, "stop_file": stop_hit(s), "then": pol.get("then")}, indent=1))
+        return 0
+
+    # stdin is read once when a non-subscription route may need it; otherwise the real claude reads it directly.
+    cc = cache_conf(pol, s)
+    cache_why = cache_blocker(pol, why) if cc else "off"
+    caching = cc is not None and cache_why is None
+    stdin_bytes = None
+    if (route != "subscription" or caching) and not sys.stdin.isatty():
+        stdin_bytes = sys.stdin.buffer.read()
+    stdin_text = stdin_bytes.decode(errors="replace") if stdin_bytes else None
+    base["prompt_chars"] = len(parsed["prompt"] or "") + len(stdin_text or "")
+    base["recipe_hash"] = recipe_hash(parsed, stdin_text)
+    base["recipe_scope"] = "argv+stdin" if (route != "subscription" or caching) else "argv"
+    ctx = {"s": s, "parsed": parsed, "site": site, "base": base, "fmt": fmt, "stdin_bytes": stdin_bytes, "stdin_text": stdin_text,
+           "chain": [], "force_capture": caching}
+    if cc is not None and not caching:
+        base["cache"] = f"skipped: {cache_why}"
+    if not caching:
+        return dispatch(route, pol, why, ctx)
+    key = cache_key(base, pol)
+    hit = cache_get(cc, key)
+    if hit:
+        meter(s, {**base, "route_taken": "cache", "why": why, "cache": "hit", "cache_key": key, "cache_age_s": round(time.time() - hit["ts"], 1),
+                  "cache_original_route": hit.get("route_taken"), "latency_ms": 0, "rc": 0, "cost_usd": 0, "cost_basis": "cache"})
+        return cache_hit_emit({**hit, "key": key}, fmt)
+    base["cache"], base["cache_key"] = "miss", key
+    real, tee = sys.stdout, _Tee(sys.stdout)
+    sys.stdout = tee
+    try:
+        rc = dispatch(route, pol, why, ctx)
+    finally:
+        sys.stdout = real
+    out = bytes(tee.buffer.data).decode(errors="replace")
+    env = envelope_of(out.encode()) if fmt == "json" else None
+    if rc == 0 and out.strip() and not (env or {}).get("is_error"):
+        cache_put(cc, key, {"ts": time.time(), "stdout": out, "route_taken": ctx.get("route_taken"), "call_site": site})
+    return rc
+
+
+def dispatch(route, pol, why, ctx):
+    s, site, fmt = ctx["s"], ctx["site"], ctx["fmt"]
+    if route == "gaents":
+        alias = resolve_alias(pol["route"], ctx["parsed"], s)
+        stop = stop_hit(s)
+        if stop:
+            return subscription(ctx, pol, f"{why}; stop file {stop}: paid route skipped")
+        cap = client_cap(pol)
+        if cap is not None and cash_spent_today(s, site) >= float(cap):
+            if (pol.get("on_cap") or "subscription") == "error":
+                meter(s, {**ctx["base"], "route_taken": "none", "why": "daily_cash_cap_usd reached", "rc": 1, "chain": ctx["chain"]})
+                return emit_gaents_error({"status": 0, "code": "cap", "message": f"daily_cash_cap_usd {cap} reached"}, fmt, alias)
+            return subscription(ctx, pol, f"daily_cash_cap_usd {cap} reached")
+        env, err, secs = run_gaents(s, pol, alias, ctx["parsed"], ctx["stdin_text"], site, "gaents")
+        if is_gate_cap(err, s) and (pol.get("on_refusal") or "error") != "subscription":
+            return emit_gate_cap(ctx, alias, err, secs, why)
+        if err and (pol.get("on_refusal") or "error") == "subscription" and (is_refusal(err, s) or is_gate_cap(err, s)):
+            return refused_to_subscription(ctx, pol, why, alias, err, secs)
+        return finish_gaents(ctx, alias, env, err, secs, why)
+
+    if route == "auto-reverse":
+        alias = resolve_alias("gaents:" + (pol.get("primary") or "same"), ctx["parsed"], s)
+        stop = stop_hit(s)
+        if stop:
+            return subscription(ctx, pol, f"auto-reverse; stop file {stop}: paid route skipped")
+        cap = client_cap(pol)
+        if cap is not None and cash_spent_today(s, site) >= float(cap):
+            return subscription(ctx, pol, f"auto-reverse; daily_cash_cap_usd {cap} reached")
+        env, err, secs = run_gaents(s, pol, alias, ctx["parsed"], ctx["stdin_text"], site, "auto_reverse")
+        if is_gate_cap(err, s):        # the subscription is not paid: auto-reverse's refusal policy applies (why says gate_cap)
+            return refused_to_subscription(ctx, pol, "auto-reverse; gate_cap", alias, err, secs)
+        if err and ((pol.get("fallback_on") or "refusal") == "any_error" or is_refusal(err, s)):
+            return refused_to_subscription(ctx, pol, "auto-reverse", alias, err, secs)
+        return finish_gaents(ctx, alias, env, err, secs, why)
+
+    if route == "cli":
+        tool = pol["route"][4:]
+        env, err, secs, info = run_cli(s, pol, tool, ctx["parsed"], ctx["stdin_text"], site)
+        if env is not None:
+            ctx["route_taken"] = f"cli:{tool}"
+            meter(s, {**ctx["base"], "route_taken": f"cli:{tool}", "why": why, "cli_model": info.get("model"),
+                      "latency_ms": int(secs * 1000), "cost_usd": 0, "cost_basis": env["cost_basis"], "is_error": env["is_error"],
+                      "rc": 1 if env["is_error"] else 0, "chain": ctx["chain"]})
+            return emit_gaents(env, fmt)
+        ctx["chain"].append({"route": f"cli:{tool}", "error": err, "latency_ms": int(secs * 1000)})
+        return then_route(ctx, pol, f"cli:{tool} {err['code']} ({err['message']})", default="subscription")
+
+    if route == "ensemble":
+        env, rows, chosen = run_ensemble(ctx, pol)
+        if env is not None:
+            ctx["route_taken"] = "ensemble"
+            meter(s, {**ctx["base"], "route_taken": "ensemble", "why": why, "pick": env["ensemble"]["pick"], "chosen": chosen,
+                      "agreement": env["ensemble"]["agreement"], "arms": rows, "latency_ms": int(env.get("duration_ms") or 0),
+                      "cost_usd": env["total_cost_usd"], "cash_cost_usd": env["ensemble"]["cash_cost_usd"],
+                      "cost_basis": "ensemble_sum", "is_error": env["is_error"], "rc": 1 if env["is_error"] else 0, "chain": ctx["chain"]})
+            return emit_gaents(env, fmt)
+        ctx["chain"].append({"route": "ensemble", "arms": rows})
+        return then_route(ctx, pol, "ensemble: no arm gave a valid answer", default="none")
+
+    if route == "auto" and limit_open_until(s) and pol.get("fallback"):
+        r = try_fallback(ctx, pol, "limit memo open (limit_memo_seconds)", None)
+        if r is not None:
+            return r
+    return subscription(ctx, pol, why, auto=route == "auto")
+
+
+def decide_then(then, ctx, pol2):
+    """Route kind for a site's `then` (after a failed cli:/ensemble route) without re-running the agentic checks (already passed)."""
+    if then.startswith("gaents:"):
+        if not resolve_alias(then, ctx["parsed"], ctx["s"]):
+            return "subscription", pol2, "no model_map entry"
+        return "gaents", pol2, "policy"
+    if then in ("auto", "auto-reverse"):
+        return then, pol2, "policy"
+    return "subscription", pol2, "policy" if then == "subscription" else f"unknown then {then!r}"
+
+
+def then_route(ctx, pol, why2, default):
+    """After a failed cli:/ensemble route: the site's `then` (subscription | gaents:<alias> | auto | auto-reverse | none)."""
+    s, fmt = ctx["s"], ctx["fmt"]
+    then = pol.get("then") or default
+    if then == "none":
+        meter(s, {**ctx["base"], "route_taken": "none", "why": why2, "rc": 1, "cost_usd": 0, "chain": ctx["chain"]})
+        if fmt == "json":
+            sys.stdout.write(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": why2,
+                                         "total_cost_usd": 0, "usage": {}, "session_id": str(uuid.uuid4())}) + "\n")
+        else:
+            sys.stderr.write(why2 + "\n")
+        return 1
+    pol2 = {**pol, "route": then}
+    route2, _, w = decide_then(then, ctx, pol2)
+    return dispatch(route2, pol2, f"{why2}; then {then}" + ("" if w == "policy" else f" ({w})"), ctx)
+
+
+def refused_to_subscription(ctx, pol, why, alias, err, secs):
+    ctx["chain"].append({"route": f"gaents:{alias}", "error": err, "latency_ms": int(secs * 1000)})
+    return subscription(ctx, pol, f"{why}; gaents refused ({err['status']} {err['code']}): subscription fallback")
+
+
+def sub_eff(ctx):
+    """Subscription meter fields: the real claude got --effort on its argv (it applies the flag itself; the CLI reports nothing)."""
+    e = ctx["base"].get("effort_requested")
+    if not e:
+        return {}
+    on_argv = any(a == "--effort" or a.startswith("--effort=") for a in ctx["parsed"]["forward"])
+    return {"effort_applied": on_argv, "effort_applied_basis": "forwarded as --effort to claude" if on_argv else "not forwarded"}
+
+
+def subscription(ctx, pol, why, auto=False):
+    """Run the real claude (stdin as read, else inherited). auto=True: on a limit, try the site's fallback alias."""
+    s, fmt = ctx["s"], ctx["fmt"]
+    capture = fmt == "json" or (auto and fmt == "text") or ctx.get("force_capture")
+    rc, out, err, secs = run_subscription(s, ctx["parsed"]["forward"], ctx["stdin_bytes"], capture)
+    kind = limit_kind(rc, out, err) if capture else None
+    if auto and kind:
+        note_limit(s, kind)
+        if pol.get("fallback"):
+            r = try_fallback(ctx, pol, f"subscription {kind}", (rc, out, err, secs))
+            if r is not None:
+                return r
+    if capture:
+        sys.stdout.buffer.write(out or b"")
+        sys.stdout.flush()
+        sys.stderr.buffer.write(err or b"")
+        sys.stderr.flush()
+    ctx["route_taken"] = "subscription"
+    meter(s, {**ctx["base"], "route_taken": "subscription",
+              "why": why if not (auto and kind) else f"{why}; subscription {kind}, no fallback taken",
+              "latency_ms": int(secs * 1000), "rc": rc, "limit_kind": kind, "cost_basis": "subscription_list_equivalent_usd",
+              "chain": ctx["chain"], **sub_eff(ctx), **sub_meter_fields(out, fmt, ctx["parsed"]["flags"].get("--model"))})
+    return rc
+
+
+def try_fallback(ctx, pol, why, sub):
+    """One fallback call when the cap allows. Returns the exit code, or None to emit the subscription result instead."""
+    s, site = ctx["s"], ctx["site"]
+    cap = client_cap(pol)
+    alias = pol["fallback"]
+    if cap is None and not pol.get("cap_at_gate"):
+        return None                                   # null cap = no fallback, unless the gate holds the cap
+    stop = stop_hit(s)
+    skip = f"stop file {stop}" if stop else (f"daily_cash_cap_usd {cap} reached"
+                                             if cap is not None and cash_spent_today(s, site) >= float(cap) else None)
+    if skip:
+        if sub:
+            meter(s, {**ctx["base"], "route_taken": "fallback_skipped", "why": f"{why}; {skip}",
+                      "latency_ms": int(sub[3] * 1000), "rc": sub[0], "chain": ctx["chain"]})
+        return None
+    env, err, secs = run_gaents(s, pol, alias, ctx["parsed"], ctx["stdin_text"], site, "auto_fallback")
+    if is_gate_cap(err, s):                           # per-user cap at the gate: a yield, no other paid route
+        return emit_gate_cap(ctx, alias, err, secs + (sub[3] if sub else 0), why)
+    if err and sub is not None:                       # fallback failed: the caller sees the subscription's own answer
+        meter(s, {**ctx["base"], "route_taken": "fallback_failed", "why": why, "alias": alias, "error": err,
+                  "latency_ms": int((sub[3] + secs) * 1000), "rc": sub[0], "chain": ctx["chain"]})
+        return None
+    return finish_gaents(ctx, alias, env, err, secs + (sub[3] if sub else 0), why, fallback=True)
+
+
+def finish_gaents(ctx, alias, env, err, secs, why, fallback=False):
+    s, site, fmt = ctx["s"], ctx["site"], ctx["fmt"]
+    if err:
+        meter(s, {**ctx["base"], "route_taken": "gaents", "why": why, "alias": alias, "fallback": fallback, "error": err,
+                  "latency_ms": int(secs * 1000), "rc": 1, "cost_usd": 0, "cost_basis": "gaents_account_usd",
+                  "effort_applied_basis": "no reply (error)" if ctx["base"].get("effort_requested") else None,
+                  "chain": ctx["chain"]})
+        return emit_gaents_error(err, fmt, alias)
+    g = env["gaents"]
+    add_cash(s, site, g["price_usd"])
+    meter(s, {**ctx["base"], "route_taken": "gaents", "why": why, "alias": alias, "fallback": fallback, "served_family": g["served_family"],
+              "model_reported": g["model_reported"], "proof": g["proof"], "latency_ms": int(secs * 1000),
+              "input_tokens": env["usage"]["input_tokens"], "output_tokens": env["usage"]["output_tokens"],
+              "cost_usd": g["price_usd"], "cost_basis": "gaents_account_usd", "is_error": env["is_error"],
+              "cache_system_prompt": g.get("cache_system_prompt"), "cached_tokens": g.get("cached_tokens"),
+              "cache_discount_usd": g.get("cache_discount_usd"), "rc": 1 if env["is_error"] else 0, "chain": ctx["chain"],
+              "effort_requested": g.get("effort_requested"), "effort_applied": g.get("effort_applied"),
+              "effort_applied_basis": g.get("effort_applied_basis"), "effort_not_applied": g.get("effort_not_applied")})
+    ctx["route_taken"] = f"gaents:{alias}"
+    return emit_gaents(env, fmt)
+
+
+def summary(a):
+    s = load_settings()
+    since = a[a.index("--since") + 1] if "--since" in a else None
+    since_ts = dt.datetime.fromisoformat(since).replace(tzinfo=dt.timezone.utc).timestamp() if since else 0
+    groups = {}
+    try:
+        lines = pathlib.Path(s["meter_log"]).read_text().splitlines() if s.get("meter_log") else []
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if r.get("ts", 0) < since_ts:
+            continue
+        k = (r.get("call_site"), r.get("route_taken"), r.get("cost_basis"))
+        g = groups.setdefault(k, {"calls": 0, "ok": 0, "usd": 0.0, "lat": []})
+        g["calls"] += 1
+        g["ok"] += 1 if r.get("rc") == 0 else 0
+        g["usd"] += float(r.get("cost_usd") or 0)
+        g["lat"].append(r.get("latency_ms") or 0)
+    print("call_site\troute_taken\tcost_basis\tcalls\tok\tusd\tmedian_ms")
+    for (cs, rt, cb), g in sorted(groups.items(), key=lambda x: str(x[0])):
+        lat = sorted(g["lat"])
+        print(f"{cs}\t{rt}\t{cb}\t{g['calls']}\t{g['ok']}\t{round(g['usd'], 6)}\t{lat[len(lat) // 2] if lat else ''}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

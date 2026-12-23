@@ -1,0 +1,148 @@
+{
+ "_about": "Example settings for gclaude. Copy to gclaude.json beside the gclaude script (or point $GCLAUDE_SETTINGS at it). Keys starting with '_' are comments. Endpoint and key come from the environment: GAENTS_BASE_URL (default https://api.gaents.com) and GAENTS_API_KEY.",
+ "default": {
+  "route": "subscription"
+ },
+ "_comment.default": "Policy for any call site with no `sites` entry. subscription = the real claude, unchanged (plus a meter row), so installing gclaude changes nothing until a site is opted in.",
+ "sites": {
+  "example-auto:*": {
+   "route": "auto",
+   "fallback": "gaents/claude-haiku",
+   "failover": "same-family",
+   "daily_cash_cap_usd": 0.25
+  },
+  "example-gateway:*": {
+   "route": "gaents:same",
+   "failover": "same-family",
+   "daily_cash_cap_usd": 0.25
+  },
+  "example-reverse:*": {
+   "route": "auto-reverse",
+   "primary": "same",
+   "failover": "same-family",
+   "daily_cash_cap_usd": 0.25
+  }
+ },
+ "_comment.sites": "call_site (exact, else glob, in this order) -> {route: subscription | gaents:<alias> | gaents:same | auto | auto-reverse | cli:<tool> | ensemble, fallback: <alias> (auto only), failover: same-family | any | null (X-Gaents-Failover header; null = the gate's default), daily_cash_cap_usd: number | null (auto: null = NO fallback; gaents route: null = no cap), on_cap: subscription | error, on_refusal: error | subscription, primary: <alias> | same (auto-reverse), fallback_on: refusal | any_error (auto-reverse), default_tools_ok: true = the owner confirms this site's calls without `--tools \"\"` never use tools, gaents_agent: account override, chat_opts: extra body keys (max_tokens, temperature), cache: true | {ttl_s, dir}, cache_system_prompt: true | false | null, effort: low | medium | high | xhigh | max (site pin), priority: header value, cap_at_gate: true | false, cli_model / timeout_s / then (cli:<tool>), arms / pick / then (ensemble)}. The <alias> is any model id the endpoint serves.",
+ "model_map": {
+  "haiku": "gaents/claude-haiku",
+  "sonnet": "gaents/claude-sonnet",
+  "opus": "gaents/claude-opus",
+  "_default": null
+ },
+ "_comment.model_map": "For route gaents:same: the caller's --model -> a model id on the endpoint. Add full model ids as keys if your callers pass them. _default = the model when no --model is given (null = stay on claude). On a non-gaents endpoint, map to that endpoint's own model ids.",
+ "gaents_agent": "default",
+ "_comment.gaents_agent": "The account name passed to the client. With no `gaents.agents` entry for it, GAENTS_API_KEY is used.",
+ "gaents": {
+  "pay_mode": "bearer",
+  "keepalive": false,
+  "call_log": "~/.gclaude/gateway-calls.jsonl",
+  "provider_cost_from_proof": false
+ },
+ "_comment.gaents": "Client settings (see gaents.py DEFAULTS for every key). base_url is deliberately absent: GAENTS_BASE_URL or the default https://api.gaents.com. keepalive true = ask the gaents gate for SSE keep-alive on long calls (gaents only). provider_cost_from_proof true = read provider cost from the gaents public proof (gaents only).",
+ "gaents_settings_file": null,
+ "_comment.gaents_settings_file": "Optional path of a JSON file with client settings (merged under the `gaents` block above).",
+ "real_claude": null,
+ "_comment.real_claude": "Path of the real claude binary. null = $GCLAUDE_REAL_CLAUDE, else the first `claude` on PATH that is not gclaude itself.",
+ "meter_log": "~/.gclaude/calls.jsonl",
+ "_comment.meter_log": "One JSON line per gclaude call (every route). null = off.",
+ "meter_join_env": {
+  "run_id": "RUN_ID"
+ },
+ "_comment.meter_join_env": "Meter-row field -> env var copied onto every row when set, so a caller can join the meter log to its own records.",
+ "state_file": "~/.gclaude/state.json",
+ "_comment.state_file": "Today's cash per call site (for daily_cash_cap_usd) and the limit memo. null = no caps enforced and no memo.",
+ "stop_files": [
+  "~/.gclaude/STOP"
+ ],
+ "_comment.stop_files": "Any existing file here = no PAID route for any call (gateway routes, auto fallback and auto-reverse go to the subscription; the meter row names the file). Create it by hand or from your own spend governor.",
+ "refusal": {
+  "statuses": [
+   402,
+   503
+  ],
+  "codes": [
+   "insufficient_balance",
+   "no_quote",
+   "cap",
+   "stopped",
+   "provider_stopped",
+   "capacity",
+   "all_routes_failed",
+   "no_cash"
+  ]
+ },
+ "_comment.refusal": "A gateway error counts as a REFUSAL (-> subscription on auto-reverse, and on gaents:<alias> sites with on_refusal: subscription) when its HTTP status or error code is listed. 503 = the client gave up after its own Retry-After loop.",
+ "gate_cap": {
+  "statuses": [
+   429
+  ],
+  "codes": [
+   "account_cap"
+  ],
+  "exit_code": 75,
+  "subtype": "gate_cap"
+ },
+ "_comment.gate_cap": "The gate's refusal at a caller's PER-USER cap. Matching errors (status AND code) are a YIELD: exit_code (75 = EX_TEMPFAIL), JSON subtype gate_cap, meter why=gate_cap; gclaude tries no other paid route.",
+ "send_call_site_header": true,
+ "_comment.send_call_site_header": "true = send the call site name to the gateway as X-Gaents-Call-Site (per-site routing on the gate reads it). An auto-detected call site is the parent script's absolute path; set false (or set GCLAUDE_CALL_SITE) if that should not leave the machine.",
+ "cache_system_prompt_aliases": [
+  "gaents/claude-*"
+ ],
+ "_comment.cache_system_prompt_aliases": "Aliases whose system prompt gclaude marks for provider prompt caching (OpenAI content-parts form with Anthropic cache_control {type: ephemeral}). A site's cache_system_prompt true/false overrides.",
+ "cache": {
+  "dir": "~/.gclaude/cache",
+  "ttl_s": 86400
+ },
+ "_comment.cache": "Defaults for the opt-in exact-recipe cache. A site turns it on with cache: true or {ttl_s, dir}. The store holds prompts' answers: mode 700/600; keep it out of version control.",
+ "cli_route": {
+  "cwd": "~/.gclaude/cli-cwd",
+  "timeout_s": 300,
+  "max_arg_bytes": 100000,
+  "auth_error_regex": "(Not signed in|Please visit the following URL to authorize|access token could not be refreshed|Failed to authenticate|log out and sign in|Please run /login)"
+ },
+ "_comment.cli_route": "For route cli:<tool>. cwd = an empty working dir so agentic CLIs load no repo context. auth_error_regex = not-logged-in texts; such a run is an error 'cli_auth' and the site's `then` route runs.",
+ "cli_tools": {
+  "gemini": {
+   "cmd": ["gemini", "-p", "{prompt}", "-o", "json"],
+   "prompt_via": "arg",
+   "prompt_via_long": "stdin",
+   "model_flag": "-m",
+   "parse": {"kind": "json", "text_keys": ["response"]},
+   "cost_basis": "cli_subscription:gemini"
+  },
+  "codex": {
+   "cmd": ["codex", "exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "-o", "{out_file}", "-"],
+   "prompt_via": "stdin",
+   "model_flag": "-m",
+   "parse": {"kind": "file"},
+   "cost_basis": "cli_subscription:codex"
+  },
+  "grok": {
+   "cmd": ["grok", "--prompt-file", "{prompt_file}", "--output-format", "json", "--tools", "", "--max-turns", "1", "--disable-web-search", "--no-subagents"],
+   "prompt_via": "file",
+   "model_flag": "-m",
+   "system_flag": "--system-prompt-override",
+   "schema_flag": "--json-schema",
+   "parse": {"kind": "json", "text_keys": ["result", "response", "text", "content"]},
+   "cost_basis": "cli_subscription:grok"
+  }
+ },
+ "_comment.cli_tools": "One-shot, tool-less invocations of locally installed CLIs. Placeholders: {prompt} {prompt_file} {out_file}. The success shapes are UNCONFIRMED until run logged in; parsing tries the listed keys.",
+ "ensemble": {
+  "timeout_s": 600
+ },
+ "effort": {
+  "body_key": "reasoning_effort",
+  "send_on_gaents": true,
+  "not_applied_path": ["gaents", "effort_not_applied"],
+  "site_pin_key": "effort",
+  "site_pin_overrides_caller": false,
+  "pin_forward_to_subscription": true,
+  "warn_stderr": true,
+  "warn_format": "gclaude: effort {requested!r} NOT applied by the gate on {alias} ({detail})"
+ },
+ "_comment.effort": "Per-request effort: the caller's --effort, or the site's pin when the caller gave none. Gateway routes send it as body[body_key]; when the reply body carries not_applied_path, the meter row says effort_applied false and (warn_stderr) one warning line goes to stderr.",
+ "limit_memo_seconds": null,
+ "_comment.limit_memo_seconds": "After an auto site sees a subscription limit, send auto calls straight to the fallback for this many seconds. null = always try the subscription first."
+}
