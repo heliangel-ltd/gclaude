@@ -7,7 +7,7 @@ GCLAUDE_DEFAULT_REPO="heliangel-ltd/gclaude"
 #   curl -fsSL https://raw.githubusercontent.com/<owner/repo>/main/install.sh | sh     (<owner/repo> = GCLAUDE_DEFAULT_REPO)
 #
 # Settings (environment):
-#   GCLAUDE_VERSION   release tag to install, e.g. v0.2.1 (default: the latest release)
+#   GCLAUDE_VERSION   release tag to install, e.g. v0.2.2 (default: the latest release)
 #   GCLAUDE_PREFIX    install prefix; files go to $GCLAUDE_PREFIX/bin (default: $HOME/.local)
 #   GCLAUDE_REPO      GitHub owner/repo (default: GCLAUDE_DEFAULT_REPO at the top of this file)
 #   GCLAUDE_RAW_URL   where the files are fetched from (default: https://raw.githubusercontent.com/$GCLAUDE_REPO/$GCLAUDE_VERSION)

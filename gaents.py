@@ -137,13 +137,27 @@ def credentials(agent, settings):
     return agent or "default", tok
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect. urllib would re-send every header, Authorization included, to whatever host the redirect
+    names. The API has no redirects, so a 3xx is an error to show (code redirect_refused), not an address to follow."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def _http(method, url, body, headers, timeout):
     req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), method=method,
                                  headers={"Content-Type": "application/json", "User-Agent": "gaents-client/1", **headers})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return _unwrap_keepalive(r.status, dict(r.headers.items()), r.read())
     except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            msg = (f"the endpoint answered with a redirect to {str(e.headers.get('Location'))[:200]!r}; not followed, so your key "
+                   "went nowhere else. Set the base URL to the final address.")
+            return e.code, dict(e.headers.items()), json.dumps({"error": {"code": "redirect_refused", "message": msg}}).encode()
         return e.code, dict(e.headers.items()), e.read()
 
 

@@ -130,8 +130,10 @@
  },
  "_comment.cli_tools": "One-shot, tool-less invocations of locally installed CLIs. Placeholders: {prompt} {prompt_file} {out_file}. The success shapes are UNCONFIRMED until run logged in; parsing tries the listed keys.",
  "ensemble": {
-  "timeout_s": 600
+  "timeout_s": 600,
+  "kill_grace_s": 2
  },
+ "_comment.ensemble": "timeout_s: each arm's own timeout (its process is killed then). kill_grace_s: how long after that gclaude waits before answering without the arm (its cost is then logged as null = unknown).",
  "effort": {
   "body_key": "reasoning_effort",
   "send_on_gaents": true,

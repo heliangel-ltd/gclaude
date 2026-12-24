@@ -4,9 +4,10 @@
 
 | claim | n | checked | how to check |
 |---|---|---|---|
-| Offline test suite passes (fake `claude`, fake gateway on loopback) | 88 tests | 2026-12-23, Python 3.10-3.13, Linux | `python3 -m pytest -q` |
+| Offline test suite passes (fake `claude`, fake gateway on loopback) | 94 tests | 2026-12-24, Python 3.10-3.13, Linux | `python3 -m pytest -q` |
 | Sends nothing home: the only network code is one function (`gaents._http`), called only for the endpoint you set | 4 call sites in the code | 2026-12-23 | `python3 -m pytest -q tests/test_no_phone_home.py && grep -n '= _http(' gaents.py` |
-| Agentic calls (tools, MCP, `--resume`, stream-json, unknown flags) always run on the real `claude` | 3 tests | 2026-12-23 | `python3 -m pytest -q -k "agentic or unknown_flag"` |
+| Agentic calls (tools, MCP, `--resume`, stream-json, unknown flags) always run on the real `claude` | 4 tests | 2026-12-24 | `python3 -m pytest -q -k "agentic or unknown_flag"` |
+| Your key is never sent on to a redirect target: a 301/302/303/307/308 from the endpoint is refused | 2 tests, 5 status codes | 2026-12-24 | `python3 -m pytest -q tests/test_redirect.py` |
 | The installer installs nothing when a checksum does not match | 2 tests (each under sh, dash, bash where present) | 2026-12-23 | `python3 -m pytest -q tests/test_install.py -k "checksum or missing_from_sums"` |
 | `gaents/grok` is a model id on the default endpoint | 1 listing | 2026-12-23 21:30Z | `curl -s https://api.gaents.com/v1/models \| grep -o '"gaents/grok"'` |
 
@@ -52,6 +53,9 @@ gclaude has no telemetry, no update check and no analytics. Everything it sends:
 | `cli:<tool>` route | runs the CLI you configured (`gemini`, `codex`, `grok`, ...) | (that CLI's own traffic) |
 | `install.sh` | downloads the release files and `SHA256SUMS` | `github.com`, `raw.githubusercontent.com` |
 
+Redirects are never followed: a 3xx from the endpoint is an error (`redirect_refused`), so the key and the prompt go only to
+the base URL you set.
+
 Logs (`~/.gclaude/calls.jsonl`, the optional cache) stay on your machine. `tests/test_no_phone_home.py` fails if a
 network module or a new request appears in the code.
 
@@ -65,7 +69,7 @@ gclaude --version
 The installer fetches `gclaude`, `gaents.py` and `gclaude.example.json` at a release tag, checks each file against the
 release's `SHA256SUMS` (any mismatch: exit 1, nothing installed) and puts them in `~/.local/bin`. It never touches your
 `gclaude.json`, uses no sudo, and running it again updates. Pin a version or change the prefix with
-`GCLAUDE_VERSION=v0.2.1` or `GCLAUDE_PREFIX=/opt/gclaude`.
+`GCLAUDE_VERSION=v0.2.2` or `GCLAUDE_PREFIX=/opt/gclaude`.
 
 Needs `curl`, Python 3.10+ (standard library only) and the `claude` CLI on PATH (or `GCLAUDE_REAL_CLAUDE`).
 

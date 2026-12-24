@@ -26,10 +26,11 @@ to the real claude unchanged):
                     like claude -p; cost 0 (the CLI's own subscription). Absent tool / not logged in / no parseable answer ->
                     the site's `then` route (default subscription). Site cli_model picks the CLI's model.
   ensemble          the site's `arms` (subscription | gaents:<alias> | cli:<tool>) in parallel; `pick`
-                    first_valid | majority; waits for all arms (cost = sum, every arm on the meter row); none valid -> `then`.
+                    first_valid | majority; waits for all arms up to timeout_s (cost = sum, every arm on the meter row; an arm
+                    cut at the timeout has cost null = unknown); none valid -> `then`.
   cache (any route) a site with cache: true (or {ttl_s}) replays a stored successful answer for the exact same recipe
-                    (recipe_hash + route) at cost 0; misses run the route and store a successful answer. Not for agentic calls
-                    or chat_opts.temperature > 0.
+                    (recipe_hash + route) at cost 0; misses run the route and store a successful answer. Not for agentic or
+                    interactive calls, calls with unknown flags, or chat_opts.temperature > 0.
 Prompt caching: gateway routes to claude-* aliases (settings cache_system_prompt_aliases; site cache_system_prompt overrides)
 send the system prompt with cache_control {type: ephemeral}; the meter row records cache_system_prompt + the gate's cached_tokens.
 Stop files: before ANY paid route (gaents, auto fallback, auto-reverse) gclaude checks settings `stop_files`; if one exists the
@@ -56,6 +57,7 @@ Extra commands (never forwarded): gclaude --gclaude-explain <claude args>  (prin
 """
 import datetime as dt
 import fcntl
+import filecmp
 import fnmatch
 import json
 import os
@@ -67,7 +69,7 @@ import sys
 import time
 import uuid
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 HERE = pathlib.Path(os.path.realpath(__file__)).parent
 sys.path.insert(0, str(HERE))
@@ -193,18 +195,31 @@ def call_site(parsed):
         return "auto:?", "parent"
 
 
+class NoRealClaude(Exception):
+    pass
+
+
 def real_claude(s):
     """The real claude binary: $GCLAUDE_REAL_CLAUDE, else settings real_claude, else the first `claude` on PATH that is not
-    this file (so gclaude can be installed as a `claude` shim without calling itself)."""
+    this file or a copy of it (so gclaude can be installed as a `claude` shim without calling itself). With none: exit 127,
+    never a bare `claude`, which could be this file again."""
+    me = os.path.realpath(__file__)
+
+    def is_me(p):
+        try:
+            return os.path.realpath(p) == me or filecmp.cmp(p, me, shallow=False)
+        except OSError:
+            return False
     c = os.environ.get("GCLAUDE_REAL_CLAUDE") or s.get("real_claude")
     if c:
+        if is_me(c):
+            raise NoRealClaude(f"the real claude is set to {c}, which is gclaude itself")
         return c
-    me = os.path.realpath(__file__)
     for d in os.environ.get("PATH", "").split(os.pathsep):
         p = os.path.join(d, "claude")
-        if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) != me:
+        if os.path.isfile(p) and os.access(p, os.X_OK) and not is_me(p):
             return p
-    return shutil.which("claude") or "claude"
+    raise NoRealClaude("real claude not found on PATH (gclaude does not run itself); install Claude Code or set GCLAUDE_REAL_CLAUDE")
 
 
 # ---------------------------------------------------------------------------------------------------------------- state
@@ -285,17 +300,18 @@ def meter(s, row):
 
 
 # ---------------------------------------------------------------------------------------------------------------- subscription
-def run_subscription(s, argv_forward, stdin_bytes, capture):
-    """Run the real claude. capture=False: stdout/stderr inherited (stream-json, agentic). Returns (rc, out, err, secs)."""
+def run_subscription(s, argv_forward, stdin_bytes, capture, timeout=None):
+    """Run the real claude. capture=False: stdout/stderr inherited (stream-json, agentic). timeout (ensemble arms only) kills
+    it and raises subprocess.TimeoutExpired. Returns (rc, out, err, secs)."""
     cmd = [real_claude(s)] + argv_forward
     t0 = time.time()
     if not capture:
         r = subprocess.run(cmd, input=stdin_bytes, stdin=None if stdin_bytes is not None else sys.stdin)
         return r.returncode, None, None, time.time() - t0
     if stdin_bytes is None:
-        r = subprocess.run(cmd, stdin=sys.stdin, capture_output=True)
+        r = subprocess.run(cmd, stdin=sys.stdin, capture_output=True, timeout=timeout)
     else:
-        r = subprocess.run(cmd, input=stdin_bytes, capture_output=True)
+        r = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout)
     return r.returncode, r.stdout, r.stderr, time.time() - t0
 
 
@@ -522,9 +538,11 @@ def _dig(d, path):
     return d
 
 
-def run_gaents(s, pol, alias, parsed, stdin_text, site, route_label):
+def run_gaents(s, pol, alias, parsed, stdin_text, site, route_label, max_timeout=None):
     """One gaents chat call. Returns (envelope | None, error dict | None, secs)."""
     gs = gaents.load_settings(s.get("gaents_settings_file"), overrides=s.get("gaents"))
+    if max_timeout is not None:
+        gs = {**gs, "timeout_s": min(float(gs["timeout_s"]), max_timeout)}
     msgs = build_messages(parsed, stdin_text)
     cache_req = mark_system_cache(msgs) if cache_system_wanted(pol, alias, s) else False
     hdrs = {"X-Gaents-Failover": pol["failover"]} if pol.get("failover") else {}
@@ -685,11 +703,22 @@ def cache_conf(pol, s):
     return {**(s.get("cache") or {}), **(c if isinstance(c, dict) else {})}
 
 
-def cache_blocker(pol, why):
+def agentic_reasons(parsed, pol):
+    """What makes this call agentic / interactive, minus `tools on` where the site says default_tools_ok."""
+    return [x for x in parsed["agentic"] if not (pol.get("default_tools_ok") and x.startswith("tools on"))]
+
+
+def cache_blocker(pol, why, parsed):
     """Why this call must not use the cache (None = cacheable). Only calls gclaude routes by policy (non-agentic, known flags)
     with deterministic settings; an owner opts a site in knowing claude -p itself is not deterministic."""
     if why != "policy":
         return why
+    # decide() answers "policy" for a subscription site before it looks at the flags, so look here
+    agentic = agentic_reasons(parsed, pol)
+    if agentic:
+        return "agentic: " + "; ".join(agentic)
+    if parsed["unknown"]:
+        return "unknown flag(s): " + " ".join(parsed["unknown"])
     t = (pol.get("chat_opts") or {}).get("temperature")
     if t not in (None, 0, 0.0):
         return f"chat_opts.temperature {t} (not deterministic)"
@@ -818,7 +847,7 @@ def _cli_parse(tool_conf, out, out_file):
     return (raw.strip() or None), (None if raw.strip() else "empty output"), {}
 
 
-def run_cli(s, pol, tool, parsed, stdin_text, site):
+def run_cli(s, pol, tool, parsed, stdin_text, site, max_timeout=None):
     """One-shot run of a locally installed CLI (settings cli_tools.<tool>). Returns (envelope | None, error | None, secs, info).
     Success is judged by parsed output, never the exit code alone (gemini can exit 0 while asking for a login)."""
     cr = s.get("cli_route") or {}
@@ -870,6 +899,8 @@ def run_cli(s, pol, tool, parsed, stdin_text, site):
         cmd += [tc["schema_flag"], schema]
     info.update(model=model, prompt_via=via)
     timeout = float(pol.get("timeout_s") or tc.get("timeout_s") or cr.get("timeout_s") or 300)
+    if max_timeout is not None:
+        timeout = min(timeout, max_timeout)
     t0 = time.time()
     try:
         r = subprocess.run(cmd, input=stdin_data if stdin_data is not None else b"", capture_output=True, cwd=str(cwd),
@@ -899,7 +930,7 @@ def run_cli(s, pol, tool, parsed, stdin_text, site):
 
 
 # ---------------------------------------------------------------------------------------------------------------- ensemble
-def run_arm(spec, ctx, pol):
+def run_arm(spec, ctx, pol, timeout=None):
     """One ensemble arm -> (envelope | None, error | None, secs, cost_usd, cost_basis). Arms: subscription, gaents:<alias>,
     cli:<tool>. Paid arms obey stop files and the site's daily cash cap (checked once, before the run)."""
     s, parsed, site, stdin_text = ctx["s"], ctx["parsed"], ctx["site"], ctx["stdin_text"]
@@ -911,17 +942,21 @@ def run_arm(spec, ctx, pol):
         stop = stop_hit(s)
         if stop:
             return None, {"status": 0, "code": "stopped", "message": f"stop file {stop}"}, 0.0, 0, None
-        env, err, secs = run_gaents(s, {**pol, "chat_opts": pol.get("chat_opts")}, alias, parsed, stdin_text, site, "ensemble")
+        cap = client_cap(pol)
+        if cap is not None and cash_spent_today(s, site) >= float(cap):
+            return None, {"status": 0, "code": "cap", "message": f"daily_cash_cap_usd {cap} reached"}, 0.0, 0, None
+        env, err, secs = run_gaents(s, {**pol, "chat_opts": pol.get("chat_opts")}, alias, parsed, stdin_text, site, "ensemble",
+                                    max_timeout=timeout)
         if err:
             return None, err, secs, 0, "gaents_account_usd"
         return env, None, secs, env["gaents"]["price_usd"] or 0, "gaents_account_usd"
     if spec.startswith("cli:"):
-        env, err, secs, _ = run_cli(s, pol, spec[4:], parsed, stdin_text, site)
+        env, err, secs, _ = run_cli(s, pol, spec[4:], parsed, stdin_text, site, max_timeout=timeout)
         return env, err, secs, 0, f"cli_subscription:{spec[4:]}"
     if spec == "subscription":
         fwd = list(parsed["forward"])
         want_json = "--output-format" in fwd
-        rc, out, err_b, secs = run_subscription(s, fwd, ctx["stdin_bytes"], True)
+        rc, out, err_b, secs = run_subscription(s, fwd, ctx["stdin_bytes"], True, timeout=timeout)
         env = envelope_of(out) if want_json and ctx["fmt"] == "json" else None
         if env is None:
             text = (out or b"").decode(errors="replace").strip()
@@ -945,38 +980,47 @@ def _answer_key(env, schema):
 
 def run_ensemble(ctx, pol):
     """Run the site's arms in parallel; pick per `pick`: first_valid (first to finish with a valid answer; schema-parsed when
-    a schema is asked) or majority (most common answer among valid ones; ties -> earliest finished). Waits for every arm (cost is
-    the sum and every arm is logged). Returns (envelope | None, arms rows, chosen arm | None)."""
-    import concurrent.futures as cf
+    a schema is asked) or majority (most common answer among valid ones; ties -> earliest finished). Waits for every arm up to
+    timeout_s: each arm gets that as its own timeout (which kills its process), and an arm still running kill_grace_s later is
+    left behind (daemon thread) with cost null = unknown. Cost is the sum and every arm is logged. Returns (envelope | None, arms rows, chosen arm | None)."""
+    import queue
+    import threading
     arms = list(pol.get("arms") or [])
     schema = ctx["parsed"]["flags"].get("--json-schema")
     t0 = time.time()
     rows, done = [], []
     timeout = float(pol.get("timeout_s") or (ctx["s"].get("ensemble") or {}).get("timeout_s") or 600)
-    with cf.ThreadPoolExecutor(max_workers=max(1, len(arms))) as ex:
-        futs = {ex.submit(run_arm, a, ctx, pol): a for a in arms}
+    grace = float((ctx["s"].get("ensemble") or {}).get("kill_grace_s", 2))
+    q = queue.Queue()
+
+    def work(i, a):
         try:
-            for f in cf.as_completed(futs, timeout=timeout):
-                a = futs[f]
-                try:
-                    env, err, secs, cost, basis = f.result()
-                except Exception as e:  # noqa: BLE001 - one arm crashing never sinks the call
-                    env, err, secs, cost, basis = None, {"status": 0, "code": type(e).__name__, "message": str(e)[:300]}, 0.0, 0, None
-                valid = env is not None and not env.get("is_error") and (not schema or "structured_output" in env)
-                row = {"arm": a, "ok": valid, "latency_ms": int(secs * 1000), "finished_ms": int((time.time() - t0) * 1000),
-                       "cost_usd": cost, "cost_basis": basis, "error": err,
-                       "answer_key": (__import__("hashlib").sha256(_answer_key(env, schema).encode()).hexdigest()[:12] if valid else None)}
-                rows.append(row)
-                if valid:
-                    done.append((a, env, row))
-        except cf.TimeoutError:
-            for f, a in futs.items():
-                if not f.done():
-                    rows.append({"arm": a, "ok": False, "error": {"status": 0, "code": "ensemble_timeout",
-                                                                   "message": f"no answer in {timeout:g}s"}, "cost_usd": 0})
-            ex.shutdown(wait=False, cancel_futures=True)
-    for a, env, row in done:
-        if row["cost_basis"] == "gaents_account_usd" and row["cost_usd"]:
+            q.put((i, run_arm(a, ctx, pol, timeout)))
+        except subprocess.TimeoutExpired:
+            q.put((i, (None, {"status": 0, "code": "ensemble_timeout", "message": f"no answer in {timeout:g}s"}, timeout, 0, None)))
+        except Exception as e:  # noqa: BLE001 - one arm crashing never sinks the call
+            q.put((i, (None, {"status": 0, "code": type(e).__name__, "message": str(e)[:300]}, 0.0, 0, None)))
+    for i, a in enumerate(arms):       # daemon threads: a stuck arm cannot hold the process open (an executor's would)
+        threading.Thread(target=work, args=(i, a), daemon=True).start()
+    waiting = dict(enumerate(arms))
+    while waiting:
+        try:
+            i, (env, err, secs, cost, basis) = q.get(timeout=max(0.0, t0 + timeout + grace - time.time()))
+        except queue.Empty:
+            break
+        a = waiting.pop(i)
+        valid = env is not None and not env.get("is_error") and (not schema or "structured_output" in env)
+        row = {"arm": a, "ok": valid, "latency_ms": int(secs * 1000), "finished_ms": int((time.time() - t0) * 1000),
+               "cost_usd": cost, "cost_basis": basis, "error": err,
+               "answer_key": (__import__("hashlib").sha256(_answer_key(env, schema).encode()).hexdigest()[:12] if valid else None)}
+        rows.append(row)
+        if valid:
+            done.append((a, env, row))
+    for a in waiting.values():
+        rows.append({"arm": a, "ok": False, "cost_usd": None, "error": {"status": 0, "code": "ensemble_timeout",
+                     "message": f"no answer in {timeout:g}s; if this arm is paid, its cost is unknown here"}})
+    for row in rows:                   # every paid arm counts toward the day's cash, valid answer or not
+        if row.get("cost_basis") == "gaents_account_usd" and row["cost_usd"]:
             add_cash(ctx["s"], ctx["site"], row["cost_usd"])
     if not done:
         return None, rows, None
@@ -1006,7 +1050,7 @@ def decide(parsed, s, site):
     route = pol.get("route") or "subscription"
     if route == "subscription":
         return "subscription", pol, "policy"
-    agentic = [x for x in parsed["agentic"] if not (pol.get("default_tools_ok") and x.startswith("tools on"))]
+    agentic = agentic_reasons(parsed, pol)
     if agentic:
         return "subscription", pol, "agentic: " + "; ".join(agentic)
     if parsed["unknown"]:
@@ -1057,7 +1101,7 @@ def main(argv):
 
     # stdin is read once when a non-subscription route may need it; otherwise the real claude reads it directly.
     cc = cache_conf(pol, s)
-    cache_why = cache_blocker(pol, why) if cc else "off"
+    cache_why = cache_blocker(pol, why, parsed) if cc else "off"
     caching = cc is not None and cache_why is None
     stdin_bytes = None
     if (route != "subscription" or caching) and not sys.stdin.isatty():
@@ -1302,4 +1346,8 @@ def summary(a):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except NoRealClaude as e:
+        sys.stderr.write(f"gclaude: {e}\n")
+        sys.exit(127)

@@ -661,6 +661,57 @@ class GclaudeTest(unittest.TestCase):
         env = json.loads(r.stdout)
         self.assertEqual((env["ensemble"]["chosen"], env["structured_output"]), ("gaents:same", {"a": 1}))
 
+    def test_cache_never_holds_agentic_or_interactive_calls_on_a_subscription_site(self):
+        sites = {"s": {"route": "subscription", "cache": True}}
+        st = {"cache": {"dir": str(self.d / "cache"), "ttl_s": 3600}}
+        for args in (["-p", "--tools", "", "--resume", "abc", "x"], ["-p", "x"], ["--tools", "", "x"], ["-p", "--tools", "", "--new-flag", "x"]):
+            with self.subTest(args=args):
+                before = len(self.fake_calls())
+                self.run_g(args, sites=sites, **st)
+                self.run_g(args, sites=sites, **st)
+                self.assertEqual(len(self.fake_calls()) - before, 2)
+                self.assertIn("skipped", self.meter()[-1]["cache"])
+
+    def _slow(self, name, secs):
+        p = self.d / name
+        p.write_text(f"#!/bin/sh\nexec sleep {secs}\n")
+        p.chmod(0o755)
+        return str(p)
+
+    def test_ensemble_timeout_bounds_the_wait(self):
+        st = self.cli_settings(slow={"cmd": [self._slow("slowcli", 20), "{prompt}"], "prompt_via": "arg", "parse": {"kind": "json"}})
+        t0 = time.time()
+        r = self.run_g(self.LEAN + ["Q"], sites={"s": {"route": "ensemble", "arms": ["gaents:same", "cli:slow"], "timeout_s": 1}}, **st)
+        self.assertLess(time.time() - t0, 8)
+        self.assertEqual(json.loads(r.stdout)["ensemble"]["chosen"], "gaents:same")
+        arms = {a["arm"]: a for a in self.meter()[0]["arms"]}
+        self.assertIn(arms["cli:slow"]["error"]["code"], ("cli_timeout", "ensemble_timeout"))
+
+    def test_ensemble_counts_paid_arms_without_a_valid_answer_and_obeys_the_cap(self):
+        FakeGaents.answer = "not json"
+        sites = {"s": {"route": "ensemble", "arms": ["gaents:same"], "then": "none", "daily_cash_cap_usd": 0.0004}}
+        args = self.LEAN + ["--json-schema", '{"type":"object"}', "Q"]
+        self.run_g(args, sites=sites)
+        cash = json.loads((self.d / "state.json").read_text())["cash"]
+        self.assertEqual(list(cash.values())[0]["s"], 0.0005)
+        self.run_g(args, sites=sites)
+        self.assertEqual(len(FakeGaents.calls), 1)                          # second run: cap reached, nothing sent
+        self.assertEqual(self.meter()[-1]["chain"][0]["arms"][0]["error"]["code"], "cap")
+
+    def test_shim_without_a_real_claude_fails_instead_of_calling_itself(self):
+        import shutil
+        for kind in ("symlink", "copy"):
+            with self.subTest(kind=kind):
+                b = self.d / kind
+                b.mkdir()
+                if kind == "symlink":
+                    (b / "claude").symlink_to(GCLAUDE)
+                else:
+                    shutil.copy2(GCLAUDE, b / "claude")
+                r = self.run_g(["-p", "x"], env_extra={"PATH": str(b)}, real_claude=None)
+                self.assertEqual(r.returncode, 127, r.stderr)
+                self.assertIn("real claude not found", r.stderr)
+
     def test_ensemble_without_arms_stays_on_claude(self):
         r = self.run_g(self.LEAN + ["Q"], sites={"s": {"route": "ensemble"}})
         self.assertEqual(json.loads(r.stdout)["result"], "sub-answer")

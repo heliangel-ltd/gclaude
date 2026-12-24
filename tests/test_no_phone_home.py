@@ -28,12 +28,12 @@ class NoPhoneHome(unittest.TestCase):
     def test_gaents_network_modules_are_urllib_only(self):
         self.assertEqual(imports(ROOT / "gaents.py") & NET_MODULES, {"urllib.error", "urllib.request"})
 
-    def test_one_urlopen_inside_http(self):
+    def test_one_open_inside_http(self):
         src = (ROOT / "gaents.py").read_text()
-        self.assertEqual(src.count("urlopen("), 1)
+        self.assertEqual((src.count("_OPENER.open("), src.count("urlopen("), src.count("build_opener(")), (1, 0, 1))
         tree = ast.parse(src)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_http")
-        self.assertIn("urlopen(", ast.get_source_segment(src, fn))
+        self.assertIn("_OPENER.open(", ast.get_source_segment(src, fn))
 
     def test_http_calls_only_the_configured_endpoint(self):
         src = (ROOT / "gaents.py").read_text()

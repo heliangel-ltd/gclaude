@@ -51,14 +51,14 @@ class InstallTest(unittest.TestCase):
                     r = self.install(shell)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertIn("checksums OK", r.stdout)
-                    self.assertIn("installed: gclaude 0.2.1", r.stdout)
+                    self.assertIn("installed: gclaude 0.2.2", r.stdout)
                     self.assertIn(f"which gclaude: {self.prefix / 'bin' / 'gclaude'}", r.stdout)
                 for f in FILES:
                     self.assertEqual((self.prefix / "bin" / f).read_bytes(), (HERE / f).read_bytes())
                 self.assertTrue(os.access(self.prefix / "bin" / "gclaude", os.X_OK))
                 self.assertEqual(sorted(p.name for p in (self.prefix / "bin").iterdir() if p.name != "__pycache__"), sorted(FILES))
                 v = subprocess.run([str(self.prefix / "bin" / "gclaude"), "--version"], capture_output=True, text=True)
-                self.assertEqual(v.stdout.strip(), "gclaude 0.2.1")
+                self.assertEqual(v.stdout.strip(), "gclaude 0.2.2")
 
     def test_keeps_existing_settings(self):
         (self.prefix / "bin").mkdir(parents=True)
@@ -149,7 +149,7 @@ class VersionFlagTest(unittest.TestCase):
         for flag in ("--version", "--gclaude-version"):
             r = subprocess.run([str(HERE / "gclaude"), flag], capture_output=True, text=True, timeout=30,
                                env={**os.environ, "GCLAUDE_SETTINGS": "/nonexistent/gclaude.json"})
-            self.assertEqual((r.returncode, r.stdout.strip()), (0, "gclaude 0.2.1"))
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "gclaude 0.2.2"))
 
     def test_version_passes_through_when_installed_as_claude(self):
         d = pathlib.Path(tempfile.mkdtemp())
