@@ -4,11 +4,11 @@
 
 | claim | n | checked | how to check |
 |---|---|---|---|
-| Offline test suite passes (fake `claude`, fake gateway on loopback) | 94 tests | 2026-12-24, Python 3.10-3.13, Linux | `python3 -m pytest -q` |
-| Sends nothing home: the only network code is one function (`gaents._http`), called only for the endpoint you set | 4 call sites in the code | 2026-12-23 | `python3 -m pytest -q tests/test_no_phone_home.py && grep -n '= _http(' gaents.py` |
+| Offline test suite passes (fake `claude`, fake gateway on loopback) | 110 tests | 2026-12-24, Python 3.10-3.13, Linux | `python3 -m pytest -q` |
+| Sends nothing home: the only network code is one function (`gaents._http`), called only for the endpoint you set | 4 call sites in the code | 2026-12-24 | `python3 -m pytest -q tests/test_no_phone_home.py && grep -n '= _http(' gaents.py` |
 | Agentic calls (tools, MCP, `--resume`, stream-json, unknown flags) always run on the real `claude` | 4 tests | 2026-12-24 | `python3 -m pytest -q -k "agentic or unknown_flag"` |
 | Your key is never sent on to a redirect target: a 301/302/303/307/308 from the endpoint is refused | 2 tests, 5 status codes | 2026-12-24 | `python3 -m pytest -q tests/test_redirect.py` |
-| The installer installs nothing when a checksum does not match | 2 tests (each under sh, dash, bash where present) | 2026-12-23 | `python3 -m pytest -q tests/test_install.py -k "checksum or missing_from_sums"` |
+| The installer installs nothing when a checksum does not match | 2 tests | 2026-12-24 | `python3 -m pytest -q tests/test_install.py -k "checksum or missing_from_sums"` |
 | `gaents/grok` is a model id on the default endpoint | 1 listing | 2026-12-23 21:30Z | `curl -s https://api.gaents.com/v1/models \| grep -o '"gaents/grok"'` |
 
 With no settings file every call goes to the real `claude`, so installing it changes nothing until you opt a call site in.
@@ -69,7 +69,7 @@ gclaude --version
 The installer fetches `gclaude`, `gaents.py` and `gclaude.example.json` at a release tag, checks each file against the
 release's `SHA256SUMS` (any mismatch: exit 1, nothing installed) and puts them in `~/.local/bin`. It never touches your
 `gclaude.json`, uses no sudo, and running it again updates. Pin a version or change the prefix with
-`GCLAUDE_VERSION=v0.2.2` or `GCLAUDE_PREFIX=/opt/gclaude`.
+`GCLAUDE_VERSION=v0.2.3` or `GCLAUDE_PREFIX=/opt/gclaude`.
 
 Needs `curl`, Python 3.10+ (standard library only) and the `claude` CLI on PATH (or `GCLAUDE_REAL_CLAUDE`).
 
@@ -110,6 +110,7 @@ Set `send_call_site_header: false` to keep call-site names off the wire.
 | `account_cap` (429), exit 75 | your per-user spend cap was reached | wait for the cap window, or raise the cap; no other paid route is tried |
 | `capacity`, `all_routes_failed` (503) | nothing could serve the model right now | retry later, or use a `failover: same-family` / `any` setting |
 | `stopped`, `provider_stopped` (503) | the service has paused paid calls for this model | pick another model, or retry later |
+| `state file ... is not readable JSON` (stderr) | today's cash totals are unknown, so sites with a `daily_cash_cap_usd` take no paid route | repair or delete the file (deleting it resets today's totals) |
 | a stop file exists | one of your `stop_files` is present: no paid route runs | remove the file when you want paid calls again |
 
 The meter log (`meter_log`, default `~/.gclaude/calls.jsonl`) has one line per call with the route asked and taken and why.

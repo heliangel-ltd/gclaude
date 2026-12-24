@@ -51,14 +51,14 @@ class InstallTest(unittest.TestCase):
                     r = self.install(shell)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertIn("checksums OK", r.stdout)
-                    self.assertIn("installed: gclaude 0.2.2", r.stdout)
+                    self.assertIn("installed: gclaude 0.2.3", r.stdout)
                     self.assertIn(f"which gclaude: {self.prefix / 'bin' / 'gclaude'}", r.stdout)
                 for f in FILES:
                     self.assertEqual((self.prefix / "bin" / f).read_bytes(), (HERE / f).read_bytes())
                 self.assertTrue(os.access(self.prefix / "bin" / "gclaude", os.X_OK))
                 self.assertEqual(sorted(p.name for p in (self.prefix / "bin").iterdir() if p.name != "__pycache__"), sorted(FILES))
                 v = subprocess.run([str(self.prefix / "bin" / "gclaude"), "--version"], capture_output=True, text=True)
-                self.assertEqual(v.stdout.strip(), "gclaude 0.2.2")
+                self.assertEqual(v.stdout.strip(), "gclaude 0.2.3")
 
     def test_keeps_existing_settings(self):
         (self.prefix / "bin").mkdir(parents=True)
@@ -90,6 +90,27 @@ class InstallTest(unittest.TestCase):
         r = self.install()
         self.assertIn("not listed in SHA256SUMS", r.stderr)
         self.assertFalse((self.prefix / "bin").exists())
+
+    def test_failed_copy_leaves_the_old_version_whole(self):
+        self.assertEqual(self.install().returncode, 0)
+        old = {f: (self.prefix / "bin" / f).read_bytes() for f in FILES}
+        for f in FILES:                                                  # a new release with every file changed
+            with open(self.mirror / f, "a") as h:
+                h.write("\n")
+        self.write_sums()
+        cp = self.fakebin / "cp"                                         # the second copy fails, as on a full disk
+        cp.write_text(f'#!/bin/sh\ncase "$1" in *gclaude.example.json) exit 1 ;; esac\nexec {shutil.which("cp")} "$@"\n')
+        cp.chmod(0o755)
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing installed", r.stderr)
+        self.assertEqual({f: (self.prefix / "bin" / f).read_bytes() for f in FILES}, old)
+        self.assertEqual([p.name for p in (self.prefix / "bin").iterdir() if ".new." in p.name], [])
+
+    def test_real_claude_must_be_a_file(self):
+        r = self.install(extra={"GCLAUDE_REAL_CLAUDE": str(self.fakebin)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is not an executable file", r.stderr)
 
     def test_missing_claude(self):
         nobin = self.d / "nobin"
@@ -149,7 +170,7 @@ class VersionFlagTest(unittest.TestCase):
         for flag in ("--version", "--gclaude-version"):
             r = subprocess.run([str(HERE / "gclaude"), flag], capture_output=True, text=True, timeout=30,
                                env={**os.environ, "GCLAUDE_SETTINGS": "/nonexistent/gclaude.json"})
-            self.assertEqual((r.returncode, r.stdout.strip()), (0, "gclaude 0.2.2"))
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "gclaude 0.2.3"))
 
     def test_version_passes_through_when_installed_as_claude(self):
         d = pathlib.Path(tempfile.mkdtemp())

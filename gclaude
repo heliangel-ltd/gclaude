@@ -64,12 +64,13 @@ import os
 import pathlib
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import time
 import uuid
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 HERE = pathlib.Path(os.path.realpath(__file__)).parent
 sys.path.insert(0, str(HERE))
@@ -169,9 +170,10 @@ def load_settings(path=None):
 
 
 def site_policy(site, s):
-    """The first `sites` entry whose key equals the call site or matches it as a glob (settings order), else `default`."""
+    """The `sites` entry whose key equals the call site, else the first one that matches it as a glob (settings order), else
+    `default`. Keys starting with '_' are comments."""
     sites = s.get("sites") or {}
-    if site in sites:
+    if site in sites and not site.startswith("_"):
         return {**(s.get("default") or {}), **sites[site], "matched": site}
     for k, v in sites.items():
         if not k.startswith("_") and fnmatch.fnmatchcase(site, k):
@@ -223,23 +225,29 @@ def real_claude(s):
 
 
 # ---------------------------------------------------------------------------------------------------------------- state
-def _locked_json(path, fn):
-    """Read-modify-write a small JSON state file under an exclusive lock; fn(dict) -> (new dict, return value)."""
+def _locked_json(path, fn, unreadable=None):
+    """Read-modify-write a small JSON state file under an exclusive lock; fn(dict) -> (new dict, return value). A file that is
+    not a JSON object is left as it is (it may hold today's cash totals): one line on stderr, and `unreadable` is returned."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        raw = os.read(fd, 1 << 20)
+        raw = os.read(fd, os.fstat(fd).st_size + 1)
         try:
             d = json.loads(raw.decode() or "{}")
         except ValueError:
-            d = {}
+            d = None
+        if not isinstance(d, dict):
+            sys.stderr.write(f"gclaude: state file {path} is not readable JSON; sites with a daily_cash_cap_usd take no paid route "
+                             "until you repair or delete it\n")
+            return unreadable
         new, ret = fn(d)
         if new is not None:
+            out = json.dumps(new).encode()
             os.lseek(fd, 0, 0)
-            os.ftruncate(fd, 0)
-            os.write(fd, json.dumps(new).encode())
+            os.write(fd, out)               # write first, then cut the rest: never an empty file in between
+            os.ftruncate(fd, len(out))
         return ret
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -251,9 +259,11 @@ def _today():
 
 
 def cash_spent_today(s, site):
+    """Today's cash for the site; infinite when the state file cannot be read, so an unknown total counts as over any cap."""
     if not s.get("state_file"):
         return 0.0
-    return _locked_json(s["state_file"], lambda d: (None, float(((d.get("cash") or {}).get(_today()) or {}).get(site) or 0)))
+    return _locked_json(s["state_file"], lambda d: (None, float(((d.get("cash") or {}).get(_today()) or {}).get(site) or 0)),
+                        unreadable=float("inf"))
 
 
 def add_cash(s, site, usd):
@@ -440,10 +450,11 @@ STOP_MAP = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use"
 
 
 def gaents_envelope(r, alias, schema, secs, route):
-    """A claude -p --output-format json envelope for one gaents Result (same keys callers read)."""
+    """A claude -p --output-format json envelope for one gaents Result (same keys callers read). OpenAI's prompt_tokens includes
+    the cached tokens; Claude's input_tokens does not, so they are taken out (input + cache read = prompt_tokens)."""
     u = r.usage or {}
-    pt, ct = int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0)
     ctok = int(getattr(r, "cached_tokens", None) or 0)
+    pt, ct = max(0, int(u.get("prompt_tokens") or 0) - ctok), int(u.get("completion_tokens") or 0)
     reported = r.model_reported or alias
     finish = (((r.body or {}).get("choices") or [{}])[0] or {}).get("finish_reason")
     env = {"type": "result", "subtype": "success", "is_error": False, "api_error_status": None,
@@ -677,7 +688,8 @@ def recipe_hash(parsed, stdin_text):
 def text_envelope(text, is_error, schema, secs, cost_usd, cost_basis, key, info, model=None, usage=None):
     """A claude -p json envelope for a non-claude answer (cli:<tool>, ensemble arms). Same keys callers read."""
     u = usage or {}
-    env = {"type": "result", "subtype": "success", "is_error": bool(is_error), "api_error_status": None,
+    env = {"type": "result", "subtype": "error_during_execution" if is_error else "success", "is_error": bool(is_error),
+           "api_error_status": None,
            "duration_ms": int(secs * 1000), "duration_api_ms": int(secs * 1000), "num_turns": 1, "result": text or "",
            "stop_reason": "end_turn", "session_id": str(uuid.uuid4()), "total_cost_usd": cost_usd, "cost_basis": cost_basis,
            "usage": {"input_tokens": int(u.get("input_tokens") or 0), "output_tokens": int(u.get("output_tokens") or 0),
@@ -827,6 +839,7 @@ def _cli_parse(tool_conf, out, out_file):
             t = ""
         return (t.strip() or None), (None if t.strip() else "no answer written"), {}
     if p.get("kind") == "json":
+        keys = p.get("text_keys") or ["result", "response", "text"]
         objs = []
         for chunk in [raw.strip()] + [l for l in raw.splitlines() if l.strip().startswith("{")]:
             try:
@@ -836,10 +849,10 @@ def _cli_parse(tool_conf, out, out_file):
             except ValueError:
                 continue
         for o in objs:
-            if o.get("type") == "error" or (o.get("error") and not any(isinstance(o.get(k), str) for k in p.get("text_keys") or [])):
+            if o.get("type") == "error" or (o.get("error") and not any(isinstance(o.get(k), str) for k in keys)):
                 e = o.get("message") or o.get("error")
                 return None, (e if isinstance(e, str) else json.dumps(e))[:300], {}
-            for k in p.get("text_keys") or ["result", "response", "text"]:
+            for k in keys:
                 if isinstance(o.get(k), str):
                     u = o.get("usage") or {}
                     return o[k], None, {"input_tokens": u.get("input_tokens"), "output_tokens": u.get("output_tokens")}
@@ -887,8 +900,6 @@ def run_cli(s, pol, tool, parsed, stdin_text, site, max_timeout=None):
     cmd[0] = exe
     if via == "stdin" and stdin_data is None:
         stdin_data = user.encode()
-    if via == "file":
-        prompt_file.write_text(user)
     model = pol.get("cli_model") or tc.get("default_model")
     if model and tc.get("model_flag"):
         cmd += [tc["model_flag"], model]
@@ -903,19 +914,21 @@ def run_cli(s, pol, tool, parsed, stdin_text, site, max_timeout=None):
         timeout = min(timeout, max_timeout)
     t0 = time.time()
     try:
+        if via == "file":                   # the prompt is on disk only while the tool runs, readable by this user only
+            with os.fdopen(os.open(prompt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                f.write(user)
         r = subprocess.run(cmd, input=stdin_data if stdin_data is not None else b"", capture_output=True, cwd=str(cwd),
                            timeout=timeout, stdin=None)
         out, err, rc = r.stdout, r.stderr, r.returncode
+        secs = time.time() - t0
+        text, emsg, usage = _cli_parse(tc, out, out_file)
     except subprocess.TimeoutExpired:
-        for f in (prompt_file, out_file):
-            f.unlink(missing_ok=True)
         return None, {"status": 0, "code": "cli_timeout", "message": f"no answer in {timeout:g}s"}, time.time() - t0, info
     except OSError as e:
         return None, {"status": 0, "code": "cli_exec_failed", "message": str(e)[:300]}, time.time() - t0, info
-    secs = time.time() - t0
-    text, emsg, usage = _cli_parse(tc, out, out_file)
-    for f in (prompt_file, out_file):
-        f.unlink(missing_ok=True)
+    finally:
+        for f in (prompt_file, out_file):
+            f.unlink(missing_ok=True)
     info["rc"] = rc
     blob = "\n".join(x.decode(errors="replace") for x in (out or b"", err or b""))
     auth_re = cr.get("auth_error_regex")
@@ -1318,8 +1331,11 @@ def finish_gaents(ctx, alias, env, err, secs, why, fallback=False):
 
 def summary(a):
     s = load_settings()
-    since = a[a.index("--since") + 1] if "--since" in a else None
-    since_ts = dt.datetime.fromisoformat(since).replace(tzinfo=dt.timezone.utc).timestamp() if since else 0
+    try:
+        since_ts = gaents.since_epoch(a[a.index("--since") + 1]) if "--since" in a else 0
+    except (IndexError, ValueError):
+        sys.stderr.write("gclaude: --since needs an ISO date or time, e.g. --since 2026-12-01 (no offset = UTC)\n")
+        return 2
     groups = {}
     try:
         lines = pathlib.Path(s["meter_log"]).read_text().splitlines() if s.get("meter_log") else []
@@ -1340,8 +1356,7 @@ def summary(a):
         g["lat"].append(r.get("latency_ms") or 0)
     print("call_site\troute_taken\tcost_basis\tcalls\tok\tusd\tmedian_ms")
     for (cs, rt, cb), g in sorted(groups.items(), key=lambda x: str(x[0])):
-        lat = sorted(g["lat"])
-        print(f"{cs}\t{rt}\t{cb}\t{g['calls']}\t{g['ok']}\t{round(g['usd'], 6)}\t{lat[len(lat) // 2] if lat else ''}")
+        print(f"{cs}\t{rt}\t{cb}\t{g['calls']}\t{g['ok']}\t{round(g['usd'], 6)}\t{int(statistics.median(g['lat']))}")
     return 0
 
 

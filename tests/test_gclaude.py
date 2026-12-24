@@ -223,13 +223,14 @@ class GclaudeTest(unittest.TestCase):
             self.assertIn(k, env)
         self.assertEqual(env["structured_output"], {"a": 2})
         self.assertEqual(env["total_cost_usd"], 0.0005)
-        self.assertEqual(env["usage"]["input_tokens"], 11)
+        # OpenAI's prompt_tokens (11) includes the 9 cached ones; Claude's input_tokens does not
+        self.assertEqual((env["usage"]["input_tokens"], env["usage"]["cache_read_input_tokens"]), (2, 9))
         self.assertEqual(env["stop_reason"], "end_turn")
         self.assertEqual(env["gaents"]["proof"], "ab" * 32)
         self.assertEqual(env["gaents"]["served_family"], "claude-haiku")
         # usage equals the single modelUsage entry, so callers' answering_model() resolves the model
         mu = env["modelUsage"]["anthropic/claude-haiku-5.5"]
-        self.assertEqual((mu["inputTokens"], mu["outputTokens"]), (11, 3))
+        self.assertEqual((mu["inputTokens"], mu["outputTokens"]), (2, 3))
         c = FakeGaents.calls[0]
         self.assertEqual(c["body"]["model"], "gaents/claude-haiku")
         self.assertEqual(c["headers"].get("X-Gaents-Failover"), "same-family")
@@ -625,6 +626,59 @@ class GclaudeTest(unittest.TestCase):
         self.assertEqual(self.meter()[-1]["route_taken"], "subscription")
         self.assertIn("agentic", self.meter()[-1]["cache"])
 
+    def test_cli_error_and_answer_in_one_object_is_an_answer(self):
+        exe = self.d / "both"
+        exe.write_text("#!/bin/sh\necho '{\"error\": \"a warning\", \"result\": \"the answer\"}'\n")
+        exe.chmod(0o755)
+        st = self.cli_settings(both={"cmd": [str(exe), "{prompt}"], "prompt_via": "arg", "parse": {"kind": "json"}})
+        r = self.run_g(self.LEAN + ["Q"], sites={"s": {"route": "cli:both", "then": "none"}}, **st)
+        self.assertEqual(json.loads(r.stdout)["result"], "the answer")
+
+    def test_cli_prompt_file_is_private_and_never_left_behind(self):
+        ok, bad = self.d / "readsit", self.d / "badexec"
+        ok.write_text("#!/bin/sh\nstat -c %a \"$1\" 2>/dev/null || stat -f %Lp \"$1\"\n")
+        bad.write_text("#!/nonexistent/interpreter\n")
+        for exe, want in ((ok, "600"), (bad, "cli_exec_failed")):
+            with self.subTest(exe=exe.name):
+                exe.chmod(0o755)
+                st = self.cli_settings(t={"cmd": [str(exe), "{prompt_file}"], "prompt_via": "file", "parse": {"kind": "text"}})
+                st["cli_route"]["tmp_dir"] = str(self.d)
+                r = self.run_g(self.LEAN + ["SECRET PROMPT"], sites={"s": {"route": "cli:t", "then": "none"}}, **st)
+                self.assertIn(want, json.loads(r.stdout)["result"])
+                self.assertEqual(list(self.d.rglob(".gclaude-*")), [])
+
+    def test_error_envelope_never_says_success(self):
+        g = load_gclaude()
+        self.assertEqual(g.text_envelope("x", True, None, 0, 0, None, "k", {})["subtype"], "error_during_execution")
+        self.assertEqual(g.text_envelope("x", False, None, 0, 0, None, "k", {})["subtype"], "success")
+
+    def test_unreadable_state_file_is_kept_and_closes_capped_paid_routes(self):
+        state = self.d / "state.json"
+        for raw in ('{"cash": {"2026', "[1]"):
+            with self.subTest(raw=raw):
+                state.write_text(raw)
+                r = self.run_g(self.LEAN + ["q"], sites={"s": {"route": "gaents:same", "daily_cash_cap_usd": 5}})
+                self.assertEqual(json.loads(r.stdout)["result"], "sub-answer")
+                self.assertEqual(FakeGaents.calls, [])
+                self.assertIn("not readable JSON", r.stderr)
+                self.assertEqual(state.read_text(), raw)
+        self.run_g(self.LEAN + ["q"], sites={"s": {"route": "gaents:same"}})       # no cap: the call goes out, the file stays
+        self.assertEqual((len(FakeGaents.calls), state.read_text()), (1, "[1]"))
+
+    def test_state_file_over_one_megabyte_keeps_its_counters(self):
+        g, p = load_gclaude(), self.d / "big.json"
+        p.write_text(json.dumps({"pad": "x" * (2 << 20), "cash": {g._today(): {"s": 1.5}}}))
+        s = {"state_file": str(p)}
+        g.add_cash(s, "s", 0.25)
+        self.assertEqual(g.cash_spent_today(s, "s"), 1.75)
+        g._locked_json(p, lambda d: ({"a": 1}, None))                              # a shorter file leaves no tail
+        self.assertEqual(json.loads(p.read_text()), {"a": 1})
+
+    def test_site_policy_exact_key_then_glob_order(self):
+        g = load_gclaude()
+        s = {"sites": {"a:*": {"route": "auto"}, "a:b": {"route": "gaents:x"}, "_note": "text", "a:c*": {"route": "gaents:y"}}}
+        self.assertEqual([g.site_policy(x, s)["matched"] for x in ("a:b", "a:c1", "_note", "z")], ["a:b", "a:*", "default", "default"])
+
     def test_ensemble_majority(self):
         a, b = self._cli("clia"), self._cli("clib")
         os.environ["FAKE_CLI_ANS_CLIA"] = "Yes"
@@ -861,6 +915,36 @@ class GclaudeTest(unittest.TestCase):
         env = {**os.environ, "GCLAUDE_SETTINGS": str(self.d / "g.json")}
         out = subprocess.run([sys.executable, GCLAUDE, "--gclaude-summary"], capture_output=True, text=True, env=env).stdout
         self.assertIn("subscription", out)
+
+    def test_summary_since_and_median(self):
+        import datetime as dt
+        t = dt.datetime(2026, 12, 1, 0, 30, tzinfo=dt.timezone.utc).timestamp()
+        (self.d / "meter.jsonl").write_text("".join(json.dumps({"ts": t, "call_site": "s", "route_taken": "r", "rc": 0,
+                                                                 "latency_ms": ms}) + "\n" for ms in (100, 200, 300, 1000)))
+        (self.d / "g.json").write_text(json.dumps(self.settings))
+        env = {**os.environ, "GCLAUDE_SETTINGS": str(self.d / "g.json")}
+
+        def run(*a):
+            return subprocess.run([sys.executable, GCLAUDE, "--gclaude-summary", *a], capture_output=True, text=True, env=env)
+        row = run().stdout.splitlines()[1].split("\t")
+        self.assertEqual((row[3], row[-1]), ("4", "250"))
+        for since, lines in (("2026-12-01", 2), ("2026-12-01T01:00:00", 1), ("2026-12-01T01:00:00+02:00", 2),
+                             ("2026-12-01T01:00:00Z", 1)):                          # 01:00+02:00 = 23:00Z the day before
+            with self.subTest(since=since):
+                self.assertEqual(len(run("--since", since).stdout.splitlines()), lines)
+        for bad in (["--since"], ["--since", "yesterday"]):
+            with self.subTest(args=bad):
+                r = run(*bad)
+                self.assertEqual((r.returncode, "ISO date" in r.stderr, "Traceback" in r.stderr), (2, True, False))
+
+
+def load_gclaude():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("gclaude_mod_t", GCLAUDE)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("gclaude_mod_t", loader))
+    loader.exec_module(mod)
+    return mod
 
 
 if __name__ == "__main__":

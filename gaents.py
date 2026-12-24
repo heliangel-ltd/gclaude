@@ -26,6 +26,7 @@ CLI:  python3 gaents.py models | chat <agent> <model> "<prompt>" [--module m] | 
       | summary [--log calls.jsonl] [--since ISO] [--json]
 """
 import json
+import math
 import os
 import pathlib
 import statistics
@@ -73,10 +74,12 @@ class Result:
 
 
 def _float_or_none(v):
+    """The finite number in v, or None (missing, not a number, nan, inf)."""
     try:
-        return float(v) if v not in (None, "") else None
-    except (TypeError, ValueError):
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
         return None
+    return f if math.isfinite(f) else None
 
 
 def _cached_tokens(h, data):
@@ -108,7 +111,7 @@ def _env_file(path):
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 out[k.strip()] = v.strip().strip("'\"")
-    except OSError:
+    except (OSError, UnicodeDecodeError):       # unreadable = no key from this file (credentials says which key is missing)
         pass
     return out
 
@@ -125,6 +128,8 @@ def credentials(agent, settings):
     $GAENTS_API_KEY."""
     a = (settings.get("agents") or {}).get(agent) if agent else None
     if a:
+        if not a.get("key_env"):
+            raise GaentsError(0, "no_key", f"settings agents.{agent} has no key_env (the name of the env var holding its key)")
         f = _env_file(a["env_file"]) if a.get("env_file") else {}
         name = os.environ.get(a.get("agent_env", "")) or f.get(a.get("agent_env", "")) or agent
         tok = os.environ.get(a["key_env"]) or f.get(a["key_env"])
@@ -172,9 +177,9 @@ def _unwrap_keepalive(status, headers, raw):
         return status, headers, raw
     try:
         doc = json.loads(raw.split(KEEPALIVE_EVENT, 1)[1].split(b"\n\n", 1)[0])
-    except ValueError:
+        return int(doc.get("status") or 502), dict(doc.get("headers") or {}), json.dumps(doc.get("body")).encode()
+    except (ValueError, TypeError, AttributeError, OverflowError):      # not JSON, or not the {status, headers, body} object
         return 502, headers, b'{"error":{"code":"bad_keepalive_answer","message":"the keep-alive answer could not be read"}}'
-    return int(doc.get("status") or 502), dict(doc.get("headers") or {}), json.dumps(doc.get("body")).encode()
 
 
 def _json(raw):
@@ -218,14 +223,18 @@ def _paid_post(path, body, agent, module, s, kind, label, extra_headers=None):
     retries_503 = 0
     while True:
         hdrs = {"Authorization": f"Bearer {tok}"}
-        st, h, raw = _http("POST", url, body, {**(extra_headers or {}), **hdrs}, s["timeout_s"])
+        try:
+            st, h, raw = _http("POST", url, body, {**(extra_headers or {}), **hdrs}, s["timeout_s"])
+        except Exception as e:      # no answer at all (refused, DNS, timeout, cut off): status 0, code = the error's name
+            _log(s, agent, module, label, kind, base, 0, None, None, t0, attempts + [0], type(e).__name__)
+            raise GaentsError(0, type(e).__name__, str(e)) from e
         attempts.append(st)
         data, proof = _json(raw), _hdr(h, "X-Proof")
         if st == 200:
             return st, h, data, t0, attempts, base
         if st == 503 and retries_503 < int(s["retry_503_max"]) and _err_code(data)[0] not in (s.get("retry_503_skip_codes") or []):
-            ra = _hdr(h, "Retry-After")
-            wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else float(s["retry_after_default_s"])
+            ra = _float_or_none(_hdr(h, "Retry-After"))
+            wait = ra if ra is not None and ra >= 0 else float(s["retry_after_default_s"])
             if wait > float(s["retry_after_cap_s"]):
                 code, msg = _err_code(data)
                 _log(s, agent, module, label, kind, base, st, proof, None, t0, attempts, code)
@@ -252,13 +261,15 @@ def _provider_cost(s, base, proof_hex):
         return None, f"proof_http_{st}"
     if p.get("provider_cost_usd") is None:
         return None, p.get("cost_source") or "not_reported"
-    return float(p["provider_cost_usd"]), p.get("cost_source") or "proof"
+    cost = _float_or_none(p["provider_cost_usd"])
+    return (None, "proof_unreadable") if cost is None else (cost, p.get("cost_source") or "proof")
 
 
 def chat(model, messages, agent=None, module=None, settings=None, headers=None, **opts):
     """One non-streamed chat completion. opts go into the body (max_tokens, temperature, ...). headers = extra request
     headers (e.g. {"X-Gaents-Failover": "same-family"}). Returns Result; raises GaentsError when nothing was delivered
-    (402 unpaid, 4xx, 503 after retries, 5xx)."""
+    (402 unpaid, 4xx, 503 after retries, 5xx; status 0 = no answer: network error or timeout). A price or cost header that is not
+    a number is None on the Result, never an error."""
     s = settings or load_settings()
     body = {"model": model, "messages": messages, **opts, "stream": False}
     st, h, data, t0, attempts, base = _paid_post("/v1/chat/completions", body, agent, module, s, "chat", model, headers)
@@ -266,11 +277,10 @@ def chat(model, messages, agent=None, module=None, settings=None, headers=None, 
     if not isinstance(data, dict):
         data = {}
     choice = (data.get("choices") or [{}])[0] or {}
-    price = _hdr(h, "X-Price-Charged-Usd")
     proof = _hdr(h, "X-Proof")
     pc, pc_src = _provider_cost(s, base, proof)
     r = Result(text=((choice.get("message") or {}).get("content") or ""), proof=proof,
-               price_usd=float(price) if price else None, quote_id=_hdr(h, "X-Quote-Id"), model=model,
+               price_usd=_float_or_none(_hdr(h, "X-Price-Charged-Usd")), quote_id=_hdr(h, "X-Quote-Id"), model=model,
                model_reported=_hdr(h, "X-Model-Reported") or data.get("model"), usage=data.get("usage") or {},
                body=data, status=st, latency_ms=latency, attempts=attempts, provider_cost_usd=pc, provider_cost_source=pc_src,
                base_url=base, served_family=_hdr(h, "X-Gaents-Served-Family") or data.get("served_family"),
@@ -341,7 +351,7 @@ def read_log(path, since_ts=None):
 
 def summarise(rows):
     """Per (module, family): calls, ok, $ charged, $ provider cost (known rows only, with the count known), median and p90
-    latency of ok calls."""
+    (nearest rank) latency of ok calls."""
     groups = {}
     for r in rows:
         k = (r.get("module") or "-", r.get("family") or family_of(r.get("model")) or "-")
@@ -362,13 +372,20 @@ def summarise(rows):
     for g in groups.values():
         lat = sorted(g.pop("lat"))
         g["median_latency_ms"] = int(statistics.median(lat)) if lat else None
-        g["p90_latency_ms"] = lat[min(len(lat) - 1, int(0.9 * len(lat)))] if lat else None
+        g["p90_latency_ms"] = lat[(9 * len(lat) + 9) // 10 - 1] if lat else None       # rank ceil(0.9 n)
         g["usd_per_ok_call"] = round(g["charged_usd"] / g["ok"], 6) if g["ok"] else None
         g["charged_usd"] = round(g["charged_usd"], 6)
         g["provider_cost_usd"] = round(g["provider_cost_usd"], 6) if g["provider_cost_known"] else None
         g["base_urls"] = sorted(g["base_urls"])
         out.append(g)
     return sorted(out, key=lambda g: (g["module"], g["family"]))
+
+
+def since_epoch(text):
+    """Epoch seconds of an ISO date or time; one with no offset is UTC. Raises ValueError when it is not ISO."""
+    import datetime as dt
+    d = dt.datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith("Z") else text)
+    return (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp()
 
 
 def _flag(a, name, default=None):
@@ -378,11 +395,7 @@ def _flag(a, name, default=None):
 def _summary_cli(a):
     s = load_settings()
     since = _flag(a, "--since")
-    since_ts = None
-    if since:
-        import datetime as dt
-        d = dt.datetime.fromisoformat(since)
-        since_ts = (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp()
+    since_ts = since_epoch(since) if since else None
     out = summarise(read_log(_flag(a, "--log", s.get("call_log")), since_ts))
     if "--json" in a:
         print(json.dumps(out, indent=1))

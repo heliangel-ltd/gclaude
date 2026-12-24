@@ -51,7 +51,7 @@
  },
  "_comment.meter_join_env": "Meter-row field -> env var copied onto every row when set, so a caller can join the meter log to its own records.",
  "state_file": "~/.gclaude/state.json",
- "_comment.state_file": "Today's cash per call site (for daily_cash_cap_usd) and the limit memo. null = no caps enforced and no memo.",
+ "_comment.state_file": "Today's cash per call site (for daily_cash_cap_usd) and the limit memo. null = no caps enforced and no memo. If the file is not readable JSON it is left alone and sites with a cap take no paid route until you repair or delete it.",
  "stop_files": [
   "~/.gclaude/STOP"
  ],

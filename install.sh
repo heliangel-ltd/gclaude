@@ -7,7 +7,7 @@ GCLAUDE_DEFAULT_REPO="heliangel-ltd/gclaude"
 #   curl -fsSL https://raw.githubusercontent.com/<owner/repo>/main/install.sh | sh     (<owner/repo> = GCLAUDE_DEFAULT_REPO)
 #
 # Settings (environment):
-#   GCLAUDE_VERSION   release tag to install, e.g. v0.2.2 (default: the latest release)
+#   GCLAUDE_VERSION   release tag to install, e.g. v0.2.3 (default: the latest release)
 #   GCLAUDE_PREFIX    install prefix; files go to $GCLAUDE_PREFIX/bin (default: $HOME/.local)
 #   GCLAUDE_REPO      GitHub owner/repo (default: GCLAUDE_DEFAULT_REPO at the top of this file)
 #   GCLAUDE_RAW_URL   where the files are fetched from (default: https://raw.githubusercontent.com/$GCLAUDE_REPO/$GCLAUDE_VERSION)
@@ -33,7 +33,7 @@ PY="$(command -v python3 2>/dev/null || true)"
 "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
   || die "$("$PY" -V 2>&1) is too old; gclaude needs Python 3.10 or newer"
 if [ -n "${GCLAUDE_REAL_CLAUDE:-}" ]; then
-  [ -x "$GCLAUDE_REAL_CLAUDE" ] || die "GCLAUDE_REAL_CLAUDE=$GCLAUDE_REAL_CLAUDE is not an executable file"
+  { [ -f "$GCLAUDE_REAL_CLAUDE" ] && [ -x "$GCLAUDE_REAL_CLAUDE" ]; } || die "GCLAUDE_REAL_CLAUDE=$GCLAUDE_REAL_CLAUDE is not an executable file"
 else
   command -v claude >/dev/null 2>&1 || die "claude (Claude Code CLI) not found on PATH; gclaude wraps it. Install it first, or set GCLAUDE_REAL_CLAUDE"
 fi
@@ -54,7 +54,8 @@ SUMS="${GCLAUDE_SUMS_URL:-https://github.com/$REPO/releases/download/$VERSION/SH
 
 # ---- download into a temp dir and verify
 TMP="$(mktemp -d)" || die "mktemp failed"
-trap 'rm -rf "$TMP"' EXIT INT TERM
+cleanup() { rm -rf "$TMP"; for f in $FILES; do rm -f "$BIN/.$f.new.$$"; done; }
+trap cleanup EXIT INT TERM
 say "installing gclaude $VERSION from $RAW"
 curl -fsSL "$SUMS" -o "$TMP/SHA256SUMS" || die "could not download $SUMS"
 for f in $FILES; do
@@ -75,11 +76,14 @@ for f in $FILES; do
 done
 say "checksums OK ($FILES)"
 
-# ---- install (each file replaced atomically; gclaude.json is never touched)
+# ---- install: write all the new files first, then rename them into place, so a full disk leaves the old set as it was
+# (gclaude.json is never touched)
 mkdir -p "$BIN" || die "cannot create $BIN"
 for f in gaents.py gclaude.example.json gclaude; do
-  cp "$TMP/$f" "$BIN/.$f.new.$$" || die "cannot write to $BIN"
-  case "$f" in gclaude) chmod 755 "$BIN/.$f.new.$$" ;; *) chmod 644 "$BIN/.$f.new.$$" ;; esac
+  cp "$TMP/$f" "$BIN/.$f.new.$$" || die "cannot write to $BIN; nothing installed"
+  case "$f" in gclaude) chmod 755 "$BIN/.$f.new.$$" ;; *) chmod 644 "$BIN/.$f.new.$$" ;; esac || die "cannot chmod in $BIN"
+done
+for f in gaents.py gclaude.example.json gclaude; do
   mv -f "$BIN/.$f.new.$$" "$BIN/$f" || die "cannot replace $BIN/$f"
 done
 
